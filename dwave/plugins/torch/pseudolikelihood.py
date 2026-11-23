@@ -131,17 +131,25 @@ def _validate_chunk(sample_chunk: int | None) -> None:
 # ---------------------------------------------------------------------- effective fields ----------
 
 
-def _use_dense_fields(n_nodes: int, n_edges: int) -> bool:
+def _use_dense_fields(n_nodes: int, n_edges: int, dtype: torch.dtype) -> bool:
     """Whether the effective fields go through the dense coupling matrix rather than two scatters
     over the edges.
 
-    The scatters cost one pass over every (sample, edge) pair, the dense product ``n_nodes**2``
-    multiply-adds per sample at a far higher throughput, so the product wins once ``n_nodes**2``
-    is within a few hundred times the number of edges, and loses on sparse graphs with thousands
-    of nodes and a few edges per node, such as the working graph of a QPU. Small graphs always
-    take the dense path.
+    The scatters touch every (configuration, edge) pair once and are bound by memory bandwidth,
+    while the dense product does ``n_nodes ** 2`` multiply-adds per configuration at the matrix
+    throughput of the device, so the product wins while ``n_nodes ** 2`` is within a multiple of
+    the number of edges set by the ratio of the two rates. Measured on an NVIDIA RTX PRO 6000
+    Blackwell GPU with chunks of 2048 configurations, the two paths take the same time at
+    ``n_nodes ** 2 / n_edges`` of about 40 in float64, whose matrix rate is a 64th of the float32
+    one on this class of device, and of about 1500 in float32, independently of the size between
+    1024 and 8192 nodes and with or without the backward pass. Graphs of up to 256 nodes always
+    take the dense path, where both paths take well under a millisecond per chunk. A device with
+    full-rate float64 arithmetic moves the float64 crossover up towards the float32 one.
     """
-    return n_nodes <= 256 or n_nodes * n_nodes <= 400 * n_edges
+    if n_nodes <= 256:
+        return True
+    crossover = 40 if dtype == torch.float64 else 1500
+    return n_nodes * n_nodes <= crossover * n_edges
 
 
 def _effective_fields(
@@ -153,7 +161,7 @@ def _effective_fields(
     The dense path is :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`; the sparse
     path adds the bias of every edge, times the spin at one endpoint, to the field at the other.
     """
-    if _use_dense_fields(graph.n_nodes, graph.n_edges):
+    if _use_dense_fields(graph.n_nodes, graph.n_edges, spins.dtype):
         return graph.effective_field(spins, linear=linear, quadratic=quadratic)
     fields = torch.zeros_like(spins)
     if graph.n_edges:
