@@ -389,9 +389,9 @@ class TestBlockSampler(unittest.TestCase):
             self.assertEqual((2, 1, 3, 5), tuple(samples.shape))
 
         with self.subTest("Invalid inputs"):
-            with self.assertRaisesRegex(ValueError, "linear must have shape"):
+            with self.assertRaisesRegex(ValueError, "one per node"):
                 sampler.sample_biases(torch.zeros(2, 4), quadratic)
-            with self.assertRaisesRegex(ValueError, "quadratic must have shape"):
+            with self.assertRaisesRegex(ValueError, "one per edge"):
                 sampler.sample_biases(linear, torch.zeros(2, 5, 4))
             with self.assertRaisesRegex(ValueError, "positive integer"):
                 sampler.sample_biases(linear, quadratic, num_samples=0)

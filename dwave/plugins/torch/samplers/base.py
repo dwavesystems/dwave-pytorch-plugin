@@ -176,30 +176,3 @@ class TorchSampler(torch.nn.Module, abc.ABC):
         if not torch.all(x[clamp_mask].abs() == 1):
             raise ValueError("x must contain only ±1 or NaN values.")
         return x, clamp_mask, batch_shape
-
-    def _validate_biases(self, linear: torch.Tensor, quadratic: torch.Tensor) -> torch.Size:
-        """Validate the shapes of explicit biases.
-
-        Args:
-            linear (torch.Tensor): Linear biases of shape ``(*batch, n_nodes)``.
-            quadratic (torch.Tensor): Quadratic biases of the edges of shape
-                ``(*batch, n_edges)``.
-
-        Raises:
-            ValueError: If the shapes do not match each other or the graph.
-
-        Returns:
-            torch.Size: The batch shape ``(*batch)``.
-        """
-        n_nodes, n_edges = self.model.n_nodes, self.model.n_edges
-        if linear.ndim < 1 or linear.shape[-1] != n_nodes:
-            raise ValueError(
-                f"linear must have shape (..., {n_nodes}), got {tuple(linear.shape)}."
-            )
-        batch_shape = linear.shape[:-1]
-        if tuple(quadratic.shape) != (*batch_shape, n_edges):
-            raise ValueError(
-                f"quadratic must have shape (..., {n_edges}) = {(*batch_shape, n_edges)}, got "
-                f"{tuple(quadratic.shape)}."
-            )
-        return batch_shape

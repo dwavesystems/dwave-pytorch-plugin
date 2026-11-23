@@ -261,6 +261,7 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
         coupling: torch.Tensor | None = None,
+        dense: bool | None = None,
     ) -> torch.Tensor:
         r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes.
 
@@ -285,6 +286,9 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
                 :meth:`~dwave.plugins.torch.graph.GraphIndex.symmetric_quadratic` matrix of the
                 quadratic biases, which a caller evaluating the fields of several blocks of nodes
                 can pass to avoid rebuilding it. Defaults to ``None``, i.e. it is built.
+            dense (bool, optional): Whether to use the dense coupling matrix or the scatters over
+                the edges (see :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`).
+                Defaults to ``None``, whichever is cheaper.
 
         Raises:
             ValueError: If explicitly given biases do not hold one bias per node or per edge, are
@@ -300,7 +304,7 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         if quadratic is None and coupling is None:
             quadratic = self.quadratic
         return super().effective_field(
-            x, linear=linear, quadratic=quadratic, idx=idx, coupling=coupling
+            x, linear=linear, quadratic=quadratic, idx=idx, coupling=coupling, dense=dense
         )
 
     def sufficient_statistics(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

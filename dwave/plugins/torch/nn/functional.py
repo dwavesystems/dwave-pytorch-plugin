@@ -315,17 +315,10 @@ def expectation(
     Returns:
         torch.Tensor: ``statistic(spins, *inputs)``, of shape ``(*batch, D)``.
     """
-    n_nodes = graph.n_nodes
-    if spins.ndim < 2 or spins.shape[-1] != n_nodes:
-        raise ValueError(f"spins must have shape (..., M, {n_nodes}), got {tuple(spins.shape)}.")
+    graph.validate_spins(spins, graph.validate_biases(linear, quadratic), values=False)
     batch_shape, n_samples = spins.shape[:-2], spins.shape[-2]
     if n_samples < 2:
         raise ValueError(f"At least two samples per model are required, got {n_samples}.")
-    if linear.ndim > 1 and linear.shape[:-1] != batch_shape:
-        raise ValueError(
-            f"linear must have shape ({n_nodes},) or be batched like spins, "
-            f"{(*batch_shape, n_nodes)}, got {tuple(linear.shape)}."
-        )
     spins = spins.detach()
     value = statistic(spins, *inputs)
     if value.ndim < 1 or value.shape[:-1] != batch_shape:

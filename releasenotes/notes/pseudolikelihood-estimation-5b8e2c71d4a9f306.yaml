@@ -19,9 +19,14 @@ features:
     sampled is the maximizer of the pseudolikelihood over one scale, found by Newton's method on
     its derivative from zero, which converges monotonically, for a batch of models at once, with
     the sandwich standard error and the exact ``±inf`` limits of a sample without excitations or
-    without relaxed spins; it returns an ``InverseTemperatureFit``. The effective fields are
-    evaluated by the dense coupling matrix of ``GraphIndex`` or, on large sparse graphs, by two
-    scatters over the edges. ``GraphRestrictedBoltzmannMachine.fit_pseudolikelihood(spins, ...)``
+    without relaxed spins; it returns an ``InverseTemperatureFit``. ``GraphIndex.effective_field``
+    gains the keyword ``dense``: ``True`` for the dense coupling matrix, ``False`` for two scatters
+    over the edges, which touch every (configuration, edge) pair once, and ``None`` (the default)
+    for whichever is cheaper by crossovers measured on a GPU; the three functions pass it on.
+    ``GraphIndex.excitation_energies`` are the energies released by single spin flips, twice the
+    spin times its effective field, and ``GraphIndex.validate_biases`` and ``validate_spins`` are
+    the checks of biases and spins against a graph that the package shares.
+    ``GraphRestrictedBoltzmannMachine.fit_pseudolikelihood(spins, ...)``
     fits a fully visible model in place. See ``examples/pseudolikelihood.py``.
 upgrade:
   - |

@@ -30,7 +30,7 @@ statistical efficiency relative to maximum likelihood.
 Three functions share the objective:
 
 * :func:`negative_log_pseudolikelihood` evaluates it under given biases, for a single model or
-  a batch of models and differentiably in the biases, as a training loss or a held-out score.
+  a batch of models and differentiably in the biases, as a training loss or a diagnostic.
 * :func:`fit_pseudolikelihood` minimizes it over all the biases of one model with L-BFGS in
   float64 and returns the estimate with diagnostics;
   :meth:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine.fit_pseudolikelihood`
@@ -55,8 +55,9 @@ fitted. Degenerate data, a node whose spin is constant across the sample or an e
 endpoint product is, send the joint estimate to infinity along that coordinate, as logistic
 regression diverges on separable data; the pure fit refuses such data, and the penalties ``l1``
 and ``l2`` of :func:`fit_pseudolikelihood` bound the estimate for any data. The effective fields
-are evaluated by a dense product with the coupling matrix of the graph, as elsewhere in the
-package, or, on large sparse graphs, by two scatters over the edges, whichever is cheaper.
+are those of :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`, whose ``dense``
+keyword every function passes on: the dense product with the coupling matrix of the graph, or two
+scatters over the edges on large sparse graphs, by default whichever is cheaper.
 """
 from __future__ import annotations
 
@@ -82,93 +83,9 @@ __all__ = [
 # ---------------------------------------------------------------------- validation ----------------
 
 
-def _validate_spins(spins: torch.Tensor, n_nodes: int, batch_shape: torch.Size = torch.Size()) -> None:
-    """Raise unless ``spins`` holds ``±1`` configurations of shape ``(*batch_shape, M, n_nodes)``."""
-    if spins.ndim < 2 or spins.shape[-1] != n_nodes:
-        raise ValueError(f"spins must have shape (..., M, {n_nodes}), got {tuple(spins.shape)}.")
-    if batch_shape and spins.shape[:-2] != batch_shape:
-        raise ValueError(
-            f"spins must have shape {(*batch_shape, 'M', n_nodes)}, batched like the biases, got "
-            f"{tuple(spins.shape)}."
-        )
-    if spins.shape[-2] == 0:
-        raise ValueError("At least one sample per model is required, got none.")
-    if not bool((spins.abs() == 1).all()):
-        raise ValueError("spins must hold ±1 values only.")
-
-
-def _validate(
-    graph: GraphIndex, linear: torch.Tensor, quadratic: torch.Tensor, spins: torch.Tensor
-) -> torch.Size:
-    """Raise unless the biases define a batch of models on ``graph`` and ``spins`` are ``±1``
-    configurations of the batch; return the batch shape."""
-    n_nodes, n_edges = graph.n_nodes, graph.n_edges
-    if linear.ndim < 1 or linear.shape[-1] != n_nodes:
-        raise ValueError(
-            f"linear must have shape (*batch, {n_nodes}), one bias per node, got "
-            f"{tuple(linear.shape)}."
-        )
-    if quadratic.ndim < 1 or quadratic.shape[-1] != n_edges:
-        raise ValueError(
-            f"quadratic must have shape (*batch, {n_edges}), one bias per edge, got "
-            f"{tuple(quadratic.shape)}."
-        )
-    batch_shape = linear.shape[:-1]
-    if quadratic.shape[:-1] != batch_shape:
-        raise ValueError(
-            "linear and quadratic must define the same batch of models, got batch shapes "
-            f"{tuple(batch_shape)} and {tuple(quadratic.shape[:-1])}."
-        )
-    _validate_spins(spins, n_nodes, batch_shape)
-    return batch_shape
-
-
 def _validate_chunk(sample_chunk: int | None) -> None:
     if sample_chunk is not None and sample_chunk < 1:
         raise ValueError(f"sample_chunk must be a positive int or None, got {sample_chunk}.")
-
-
-# ---------------------------------------------------------------------- effective fields ----------
-
-
-def _use_dense_fields(n_nodes: int, n_edges: int, dtype: torch.dtype) -> bool:
-    """Whether the effective fields go through the dense coupling matrix rather than two scatters
-    over the edges.
-
-    The scatters touch every (configuration, edge) pair once and are bound by memory bandwidth,
-    while the dense product does ``n_nodes ** 2`` multiply-adds per configuration at the matrix
-    throughput of the device, so the product wins while ``n_nodes ** 2`` is within a multiple of
-    the number of edges set by the ratio of the two rates. Measured on an NVIDIA RTX PRO 6000
-    Blackwell GPU with chunks of 2048 configurations, the two paths take the same time at
-    ``n_nodes ** 2 / n_edges`` of about 40 in float64, whose matrix rate is a 64th of the float32
-    one on this class of device, and of about 1500 in float32, independently of the size between
-    1024 and 8192 nodes and with or without the backward pass. Graphs of up to 256 nodes always
-    take the dense path, where both paths take well under a millisecond per chunk. A device with
-    full-rate float64 arithmetic moves the float64 crossover up towards the float32 one.
-    """
-    if n_nodes <= 256:
-        return True
-    crossover = 40 if dtype == torch.float64 else 1500
-    return n_nodes * n_nodes <= crossover * n_edges
-
-
-def _effective_fields(
-    graph: GraphIndex, spins: torch.Tensor, linear: torch.Tensor, quadratic: torch.Tensor
-) -> torch.Tensor:
-    """Effective fields of spins of shape ``(..., M, n_nodes)`` under biases batched like them
-    or unbatched, all floating tensors of one dtype and device; differentiable in the biases.
-
-    The dense path is :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`; the sparse
-    path adds the bias of every edge, times the spin at one endpoint, to the field at the other.
-    """
-    if _use_dense_fields(graph.n_nodes, graph.n_edges, spins.dtype):
-        return graph.effective_field(spins, linear=linear, quadratic=quadratic)
-    fields = torch.zeros_like(spins)
-    if graph.n_edges:
-        edge_biases = quadratic if quadratic.ndim == 1 else quadratic.unsqueeze(-2)
-        fields = fields.index_add(-1, graph.edge_idx_i, edge_biases * spins[..., graph.edge_idx_j])
-        fields = fields.index_add(-1, graph.edge_idx_j, edge_biases * spins[..., graph.edge_idx_i])
-    return fields + (linear if linear.ndim == 1 else linear.unsqueeze(-2))
 
 
 # ---------------------------------------------------------------------- the objective -------------
@@ -180,17 +97,22 @@ def negative_log_pseudolikelihood(
     quadratic: torch.Tensor,
     spins: torch.Tensor,
     reduction: Literal["mean", "sum", "none"] = "mean",
+    dense: bool | None = None,
 ) -> torch.Tensor:
     r"""Negative log-pseudolikelihood of spins under the Ising models of given biases.
 
     The negative log-pseudolikelihood of a configuration is the sum over the nodes of the
     negative log probability of each spin given all the others,
     :math:`\sum_i \mathrm{softplus}(2 s_i \theta_i(s))` with :math:`\theta` the effective
-    fields (see the module docstring). It is differentiable in the biases, so it serves as a
-    training loss, and, in nats per configuration, as a held-out score (lower is better). The
-    biases define one model or a batch of them, as in
-    :meth:`~dwave.plugins.torch.graph.GraphIndex.energy`; the ``(M, n_edges)``-sized
-    intermediates are materialized in one pass, so chunk a large sample externally.
+    fields (see the module docstring), in `nats <https://en.wikipedia.org/wiki/Nat_(unit)>`_ per
+    configuration. It is differentiable in the biases, so it serves as a training loss, and it
+    is a diagnostic of how well a model predicts each spin from the others. It is not a
+    likelihood: each term is the log loss of one spin's conditional distribution, a proper score
+    of the conditionals but not of the joint distribution, so values are not comparable across
+    model classes and do not enter likelihood-based criteria; selecting models by it is a
+    heuristic. The biases define one model or a batch of them, as in
+    :meth:`~dwave.plugins.torch.graph.GraphIndex.energy`; the intermediates of one pass over the
+    whole sample are materialized at once, so chunk a large sample externally.
 
     Args:
         graph (GraphIndex): The graph of the models.
@@ -203,6 +125,10 @@ def negative_log_pseudolikelihood(
             ``(..., M, n_nodes)`` for a single model.
         reduction (str): ``"mean"`` (default) or ``"sum"`` over the ``M`` configurations of
             each model, or ``"none"`` for the value of every configuration.
+        dense (bool, optional): Passed on to
+            :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`: ``True`` for the dense
+            coupling matrix, ``False`` for the scatters over the edges, ``None`` (default) for
+            whichever is cheaper.
 
     Raises:
         ValueError: If the biases do not hold one bias per node and per edge or are not batched
@@ -215,9 +141,11 @@ def negative_log_pseudolikelihood(
     """
     if reduction not in ("mean", "sum", "none"):
         raise ValueError(f'reduction must be "mean", "sum" or "none", got {reduction!r}.')
-    _validate(graph, linear, quadratic, spins)
+    graph.validate_spins(spins, graph.validate_biases(linear, quadratic))
     spins = spins.to(device=linear.device, dtype=linear.dtype)
-    fields = _effective_fields(graph, spins, linear, quadratic)
+    fields = graph.effective_field(spins, linear=linear, quadratic=quadratic, dense=dense)
+    # The conditional probability of a spin is sigmoid(-2 s theta), whose negative log is
+    # log(1 + exp(2 s theta)) = softplus(2 s theta)
     values = F.softplus(2.0 * spins * fields).sum(-1)
     if reduction == "mean":
         return values.mean(-1)
@@ -301,6 +229,7 @@ def fit_pseudolikelihood(
     sample_chunk: int | None = 2048,
     l1: float = 0.0,
     l2: float = 0.0,
+    dense: bool | None = None,
 ) -> PseudolikelihoodFit:
     r"""Fit the biases of an Ising model on a graph to spin data by maximum pseudolikelihood.
 
@@ -343,6 +272,10 @@ def fit_pseudolikelihood(
         l1 (float): Strength of the Laplace (lasso) penalty. Defaults to 0.
         l2 (float): Strength of the Gaussian (ridge) penalty. Defaults to 0; the pure maximum
             pseudolikelihood estimate, which refuses degenerate data.
+        dense (bool, optional): Passed on to
+            :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`: ``True`` for the dense
+            coupling matrix, ``False`` for the scatters over the edges, ``None`` (default) for
+            whichever is cheaper.
 
     Raises:
         ValueError: If ``spins`` are not ``±1`` values of the shape above, an option is invalid,
@@ -354,7 +287,7 @@ def fit_pseudolikelihood(
         PseudolikelihoodFit: The fitted biases, in ``torch.float64`` on the graph's device,
         with the NLPL, gradient norm, iteration and evaluation counts, and a convergence flag.
     """
-    _validate_spins(spins, graph.n_nodes)
+    graph.validate_spins(spins)
     if spins.ndim != 2:
         raise ValueError(
             "fit_pseudolikelihood fits a single model: spins must have shape "
@@ -392,7 +325,9 @@ def fit_pseudolikelihood(
         nlpl = torch.zeros((), dtype=dtype, device=device)
         for start in range(0, num_samples, chunk):
             s = spins[start:start + chunk].to(device=device, dtype=dtype)
-            fields = _effective_fields(graph, s, linear, quadratic)
+            fields = graph.effective_field(s, linear=linear, quadratic=quadratic, dense=dense)
+            # p(s_i | rest) = exp(-s_i theta_i) / (exp(-theta_i) + exp(theta_i))
+            #              = 1 / (1 + exp(2 s_i theta_i)), so -log p = softplus(2 s_i theta_i)
             chunk_nlpl = F.softplus(2.0 * s * fields).sum() / num_samples
             chunk_nlpl.backward()
             nlpl += chunk_nlpl.detach()
@@ -457,12 +392,11 @@ def _excitation_energies(
     quadratic: torch.Tensor,
     spins: torch.Tensor,
     chunk: int,
+    dense: bool | None,
 ) -> torch.Tensor:
-    r"""Single-spin excitation energies :math:`\epsilon_i(s) = E(s) - E(s^{(i)}) = 2 s_i
-    \theta_i(s)`, :math:`s^{(i)}` being :math:`s` with spin :math:`i` flipped: positive where the
-    flip would lower the energy (the spin is excited against its field), negative where the spin
-    is relaxed. Evaluated without autograd in float64, in ``chunk``-row chunks; the result has
-    the shape of ``spins``, on the device of the biases.
+    """The :meth:`~dwave.plugins.torch.graph.GraphIndex.excitation_energies` of the sample,
+    evaluated without autograd in float64, in ``chunk``-row chunks; the result has the shape
+    of ``spins``, on the device of the biases.
     """
     device, dtype = linear.device, torch.float64
     linear, quadratic = linear.detach().to(dtype), quadratic.detach().to(dtype)
@@ -470,8 +404,8 @@ def _excitation_energies(
     with torch.no_grad():
         for start in range(0, spins.shape[-2], chunk):
             s = spins[..., start:start + chunk, :].to(device=device, dtype=dtype)
-            energies[..., start:start + chunk, :] = 2.0 * s * _effective_fields(
-                graph, s, linear, quadratic
+            energies[..., start:start + chunk, :] = graph.excitation_energies(
+                s, linear=linear, quadratic=quadratic, dense=dense
             )
     return energies
 
@@ -485,6 +419,7 @@ def fit_inverse_temperature(
     max_iter: int = 100,
     tolerance: float = 1e-10,
     sample_chunk: int | None = 2048,
+    dense: bool | None = None,
 ) -> InverseTemperatureFit:
     r"""Estimate the inverse temperature at which spins were sampled from the models of given
     biases, by maximum pseudolikelihood.
@@ -534,6 +469,12 @@ def fit_inverse_temperature(
     overshooting, with quadratic convergence near it; no bracket is needed. The iteration of a
     model stops once its Newton step is at most ``tolerance * (1 + |beta|)``.
 
+    The iteration is written out rather than delegated to SciPy's ``root_scalar``, which solves
+    one scalar equation at a time on the CPU: here all the models of a batch are solved at once
+    by a few elementwise passes on the device of the data, the monotone convergence from zero
+    needs no bracketing or safeguards, and no SciPy dependency is needed; the agreement with the
+    SciPy-based estimator of dwave-system is tested to ten decimal places.
+
     The derivative crosses zero only if some :math:`\epsilon_i(s)` is positive and some
     negative. A sample without any excitation, every spin in its lower-energy state given its
     neighbours, as a repeated ground state, puts the maximizer at :math:`\beta = +\infty` (zero
@@ -565,6 +506,10 @@ def fit_inverse_temperature(
         sample_chunk (int, optional): Rows per chunk while building the excitation energies and
             evaluating the derivatives. Defaults to 2048; ``None`` processes the whole sample at
             once.
+        dense (bool, optional): Passed on to
+            :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`: ``True`` for the dense
+            coupling matrix, ``False`` for the scatters over the edges, ``None`` (default) for
+            whichever is cheaper.
 
     Raises:
         ValueError: If the biases do not hold one bias per node and per edge or are not batched
@@ -576,7 +521,7 @@ def fit_inverse_temperature(
         InverseTemperatureFit: The estimates, their standard errors and convergence flags, of
         shape ``spins.shape[:-2]``, in ``torch.float64`` on the device of the biases.
     """
-    _validate(graph, linear, quadratic, spins)
+    graph.validate_spins(spins, graph.validate_biases(linear, quadratic))
     _validate_chunk(sample_chunk)
     if max_iter < 1:
         raise ValueError(f"max_iter must be a positive int, got {max_iter}.")
@@ -585,7 +530,7 @@ def fit_inverse_temperature(
 
     num_samples = spins.shape[-2]
     chunk = num_samples if sample_chunk is None else sample_chunk
-    energies = _excitation_energies(graph, linear, quadratic, spins, chunk)
+    energies = _excitation_energies(graph, linear, quadratic, spins, chunk, dense)
     batch_shape, device = energies.shape[:-2], energies.device
 
     num_excited = (energies > 0).sum((-2, -1))

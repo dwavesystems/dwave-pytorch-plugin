@@ -28,9 +28,10 @@ class GraphIndex(torch.nn.Module):
     Nodes are indexed by their position in ``nodes`` and edges by their position in ``edges``.
     Quadratic biases are given *per edge*, as tensors of shape ``(..., n_edges)`` in the order of
     :attr:`edges`. Where a dense matrix product is the efficient computation, as in :meth:`energy`
-    and :meth:`effective_field`, the coupling matrix is built on the fly by :meth:`dense_quadratic`
-    and discarded afterwards, so the per-edge biases are the only representation that is stored,
-    optimized and exchanged. The index tensors are non-persistent buffers: they move with
+    and, on all but large sparse graphs, :meth:`effective_field`, the coupling matrix is built on
+    the fly by :meth:`dense_quadratic` and discarded afterwards, so the per-edge biases are the
+    only representation that is stored, optimized and exchanged. The index tensors are
+    non-persistent buffers: they move with
     :meth:`~torch.nn.Module.to` but, being derived from ``nodes`` and ``edges``, are not saved
     in :meth:`~torch.nn.Module.state_dict`, which holds parameters only. Modules defined on a
     graph, such as
@@ -46,10 +47,11 @@ class GraphIndex(torch.nn.Module):
         ValueError: If ``nodes`` contains duplicates, an edge references an unknown node, an
             edge is a self-loop, or an edge is duplicated (in either orientation).
 
-    The module also evaluates the Ising :meth:`energy` and :meth:`effective_field` of spins
-    under biases that are given explicitly, for a single model or a batch of models on the graph.
-    Subclasses that own parameters, such as the Boltzmann machine, wrap these methods with their
-    own biases.
+    The module also evaluates the Ising :meth:`energy`, :meth:`effective_field` and
+    :meth:`excitation_energies` of spins under biases that are given explicitly, for a single
+    model or a batch of models on the graph, and checks such biases and spins against the graph
+    with :meth:`validate_biases` and :meth:`validate_spins`. Subclasses that own parameters, such
+    as the Boltzmann machine, wrap these methods with their own biases.
 
     Attributes:
         nodes (tuple[Hashable, ...]): The nodes, in index order.
@@ -225,6 +227,7 @@ class GraphIndex(torch.nn.Module):
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
         coupling: torch.Tensor | None = None,
+        dense: bool | None = None,
     ) -> torch.Tensor:
         r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes under given biases.
 
@@ -244,28 +247,142 @@ class GraphIndex(torch.nn.Module):
             coupling (torch.Tensor, optional): The :meth:`symmetric_quadratic` of ``quadratic``,
                 which a caller evaluating the fields of several blocks of nodes can pass to avoid
                 rebuilding it. Defaults to ``None``, i.e. it is built from ``quadratic``.
+            dense (bool, optional): Whether to evaluate the fields with the dense coupling matrix
+                (``True``), which costs ``n_nodes ** 2`` multiply-adds per configuration, or by
+                two scatters over the edges (``False``), which touch every (configuration, edge)
+                pair once. Defaults to ``None``: the dense product for graphs of up to 256 nodes
+                and whenever ``n_nodes ** 2 <= 40 * n_edges`` in float64 or
+                ``n_nodes ** 2 <= 1500 * n_edges`` in other dtypes, the crossovers measured on an
+                NVIDIA RTX PRO 6000 Blackwell GPU, where float64 matrix products run at a 64th of
+                the float32 rate, with chunks of 2048 configurations, for 1024 to 8192 nodes and
+                with or without the backward pass; a device with full-rate float64 arithmetic
+                moves the float64 crossover up towards the float32 one. A given ``coupling``
+                implies the dense product.
 
         Raises:
-            ValueError: If neither or both of ``quadratic`` and ``coupling`` are given, ``linear``
-                does not hold one bias per node, or the biases are not batched alike.
+            ValueError: If neither or both of ``quadratic`` and ``coupling`` are given, ``coupling``
+                is given with ``dense=False``, ``quadratic`` does not hold one bias per edge,
+                ``linear`` does not hold one bias per node, or the biases are not batched alike.
 
         Returns:
             torch.Tensor: Effective fields of shape ``(..., n_nodes)`` or ``(..., len(idx))``.
         """
-        if coupling is None:
+        if coupling is not None:
+            if quadratic is not None:
+                raise ValueError("Give either `quadratic` or `coupling`, not both.")
+            if dense is False:
+                raise ValueError("The scatters over the edges need `quadratic`, not `coupling`.")
+            self._check_linear(linear, coupling.shape[:-2])
+        else:
             if quadratic is None:
                 raise ValueError("Either `quadratic` or `coupling` is required.")
-            coupling = self.symmetric_quadratic(quadratic)
-        elif quadratic is not None:
-            raise ValueError("Give either `quadratic` or `coupling`, not both.")
-        self._check_linear(linear, coupling.shape[:-2])
+            if quadratic.shape[-1] != self.n_edges:
+                raise ValueError(f"Expected {self.n_edges} edge biases, got {quadratic.shape[-1]}.")
+            self._check_linear(linear, quadratic.shape[:-1])
+            if dense is None:
+                # The crossovers of the two paths measured on a GPU, see the docstring
+                crossover = 40 if quadratic.dtype == torch.float64 else 1500
+                dense = self.n_nodes <= 256 or self.n_nodes ** 2 <= crossover * self.n_edges
+            if dense:
+                coupling = self.symmetric_quadratic(quadratic)
         x, squeeze = self._align_shapes(x, linear)
         spins = torch.nan_to_num(x, nan=0.0)
         fields = linear if linear.ndim == 1 else linear.unsqueeze(-2)
         if idx is not None:
-            fields, coupling = fields[..., idx], coupling[..., :, idx]
-        fields = fields + spins @ coupling
+            fields = fields[..., idx]
+        if coupling is not None:
+            fields = fields + spins @ (coupling if idx is None else coupling[..., :, idx])
+        else:
+            # Every edge adds its bias times the spin at one endpoint to the field at the other
+            edge_biases = quadratic if quadratic.ndim == 1 else quadratic.unsqueeze(-2)
+            scattered = torch.zeros_like(spins)
+            scattered = scattered.index_add(
+                -1, self.edge_idx_i, edge_biases * spins[..., self.edge_idx_j]
+            )
+            scattered = scattered.index_add(
+                -1, self.edge_idx_j, edge_biases * spins[..., self.edge_idx_i]
+            )
+            fields = fields + (scattered if idx is None else scattered[..., idx])
         return fields.squeeze(-2) if squeeze else fields
+
+    def excitation_energies(
+        self,
+        x: torch.Tensor,
+        *,
+        linear: torch.Tensor,
+        quadratic: torch.Tensor | None = None,
+        idx: torch.Tensor | None = None,
+        coupling: torch.Tensor | None = None,
+        dense: bool | None = None,
+    ) -> torch.Tensor:
+        r"""Energies released by flipping single spins,
+        :math:`\epsilon_k(s) = E(s) - E(s^{(k)}) = 2 s_k h^{\text{eff}}_k(s)`, :math:`s^{(k)}`
+        being :math:`s` with spin :math:`k` flipped: positive where the flip would lower the
+        energy, i.e. the spin is excited against its effective field, and negative where the spin
+        is relaxed.
+
+        The arguments are those of :meth:`effective_field` and the energies have the shape of its
+        result; the energy of an unknown spin (``torch.nan``) is ``torch.nan``.
+        """
+        fields = self.effective_field(
+            x, linear=linear, quadratic=quadratic, idx=idx, coupling=coupling, dense=dense
+        )
+        return 2.0 * (x if idx is None else x[..., idx]) * fields
+
+    # ------------------------------------------------------------------ validation ---------------
+
+    def validate_biases(self, linear: torch.Tensor, quadratic: torch.Tensor) -> torch.Size:
+        """Check that biases define one model or a batch of models on the graph.
+
+        Args:
+            linear (torch.Tensor): Linear biases of shape ``(*batch, n_nodes)``.
+            quadratic (torch.Tensor): Quadratic biases of the edges of shape ``(*batch, n_edges)``.
+
+        Raises:
+            ValueError: If ``linear`` does not hold one bias per node, ``quadratic`` does not hold
+                one bias per edge, or the two are not batched alike.
+
+        Returns:
+            torch.Size: The batch shape ``(*batch)``, empty for a single model.
+        """
+        if quadratic.ndim < 1 or quadratic.shape[-1] != self.n_edges:
+            raise ValueError(
+                f"Expected {self.n_edges} quadratic biases (one per edge), got shape "
+                f"{tuple(quadratic.shape)}."
+            )
+        self._check_linear(linear, quadratic.shape[:-1])
+        return linear.shape[:-1]
+
+    def validate_spins(
+        self, spins: torch.Tensor, batch_shape: torch.Size | None = None, *, values: bool = True
+    ) -> None:
+        """Check that spins are configurations of the graph, batched like given biases.
+
+        Args:
+            spins (torch.Tensor): Spins expected to have shape ``(..., M, n_nodes)``, ``M``
+                configurations with one column per node.
+            batch_shape (torch.Size, optional): The batch shape of the biases the spins go with,
+                as returned by :meth:`validate_biases`; when it is not empty, the spins must have
+                shape ``(*batch_shape, M, n_nodes)``. Defaults to ``None``, any leading shape.
+            values (bool): Whether to check that every entry is ``±1``. Defaults to ``True``.
+
+        Raises:
+            ValueError: If ``spins`` do not have the expected shape, hold no configuration, or,
+                with ``values``, hold a value other than ``±1``.
+        """
+        if spins.ndim < 2 or spins.shape[-1] != self.n_nodes:
+            raise ValueError(
+                f"spins must have shape (..., M, {self.n_nodes}), got {tuple(spins.shape)}."
+            )
+        if batch_shape and spins.shape[:-2] != batch_shape:
+            raise ValueError(
+                f"spins must have shape {(*batch_shape, 'M', self.n_nodes)}, batched like the "
+                f"biases, got {tuple(spins.shape)}."
+            )
+        if spins.shape[-2] == 0:
+            raise ValueError("At least one sample per model is required, got none.")
+        if values and not bool((spins.abs() == 1).all()):
+            raise ValueError("spins must hold ±1 values only.")
 
     def _check_linear(self, linear: torch.Tensor, batch_shape: torch.Size) -> None:
         """Raise unless ``linear`` holds one bias per node for every model of a batch.

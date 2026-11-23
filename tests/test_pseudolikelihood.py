@@ -21,14 +21,12 @@ planted biases."""
 import itertools
 import math
 import unittest
-import unittest.mock
 
 import dimod
 import torch
 from dwave.system.temperatures import maximum_pseudolikelihood as mpl
 from dwave.system.temperatures import maximum_pseudolikelihood_temperature as mple
 
-from dwave.plugins.torch import pseudolikelihood
 from dwave.plugins.torch.graph import GraphIndex
 from dwave.plugins.torch.pseudolikelihood import (
     InverseTemperatureFit,
@@ -128,30 +126,27 @@ class TestNegativeLogPseudolikelihood(unittest.TestCase):
         linear, quadratic = random_biases(GRAPH, seed=4)
         spins = randspins(6, 4, seed=5).double()
         for dense in (True, False):
-            with self.subTest(dense=dense), unittest.mock.patch.object(
-                pseudolikelihood, "_use_dense_fields", return_value=dense
-            ):
+            with self.subTest(dense=dense):
                 biases = linear.clone().requires_grad_(), quadratic.clone().requires_grad_()
-                self.assertTrue(
-                    torch.autograd.gradcheck(lambda h, J: nlpl(GRAPH, h, J, spins), biases)
-                )
+                self.assertTrue(torch.autograd.gradcheck(
+                    lambda h, J: nlpl(GRAPH, h, J, spins, dense=dense), biases
+                ))
         with self.subTest("The scatter path agrees with the dense path, batched too"):
             batched = torch.stack([linear, 2 * linear]), torch.stack([quadratic, -quadratic])
             batched_spins = randspins(2, 3, 4, seed=6).double()
-            expected = nlpl(GRAPH, *batched, batched_spins, reduction="none")
-            with unittest.mock.patch.object(pseudolikelihood, "_use_dense_fields", return_value=False):
-                torch.testing.assert_close(
-                    nlpl(GRAPH, *batched, batched_spins, reduction="none"), expected
-                )
+            expected = nlpl(GRAPH, *batched, batched_spins, reduction="none", dense=True)
+            torch.testing.assert_close(
+                nlpl(GRAPH, *batched, batched_spins, reduction="none", dense=False), expected
+            )
 
     def test_validation(self):
         linear, quadratic = random_biases(GRAPH)
         spins = randspins(3, 4).double()
         with self.assertRaisesRegex(ValueError, "reduction"):
             nlpl(GRAPH, linear, quadratic, spins, reduction="max")
-        with self.assertRaisesRegex(ValueError, "one bias per node"):
+        with self.assertRaisesRegex(ValueError, "one per node"):
             nlpl(GRAPH, linear[:3], quadratic, spins)
-        with self.assertRaisesRegex(ValueError, "one bias per edge"):
+        with self.assertRaisesRegex(ValueError, "one per edge"):
             nlpl(GRAPH, linear, quadratic[:3], spins)
         with self.assertRaisesRegex(ValueError, "same batch of models"):
             nlpl(GRAPH, linear.expand(2, 4), quadratic, spins)
@@ -260,6 +255,10 @@ class TestFitInverseTemperature(unittest.TestCase):
                 chunked = fit_inverse_temperature(GRAPH, linear, quadratic, spins, sample_chunk=sample_chunk)
                 torch.testing.assert_close(chunked.beta, fit.beta)
                 torch.testing.assert_close(chunked.beta_stderr, fit.beta_stderr)
+        with self.subTest("The scatter path gives the same estimate"):
+            scattered = fit_inverse_temperature(GRAPH, linear, quadratic, spins, dense=False)
+            torch.testing.assert_close(scattered.beta, fit.beta)
+            torch.testing.assert_close(scattered.beta_stderr, fit.beta_stderr)
         with self.subTest("A single Newton step is the moment estimate, and is not converged"):
             energies = 2 * spins * GRAPH.effective_field(spins, linear=linear, quadratic=quadratic)
             moment = -2 * energies.sum() / energies.square().sum()
@@ -350,8 +349,7 @@ class TestFitPseudolikelihood(unittest.TestCase):
                 torch.testing.assert_close(chunked.linear, fit.linear, rtol=1e-5, atol=1e-6)
                 torch.testing.assert_close(chunked.quadratic, fit.quadratic, rtol=1e-5, atol=1e-6)
         with self.subTest("The scatter path gives the same estimate"):
-            with unittest.mock.patch.object(pseudolikelihood, "_use_dense_fields", return_value=False):
-                sparse = fit_pseudolikelihood(GRAPH, self.spins)
+            sparse = fit_pseudolikelihood(GRAPH, self.spins, dense=False)
             torch.testing.assert_close(sparse.linear, fit.linear, rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(sparse.quadratic, fit.quadratic, rtol=1e-5, atol=1e-6)
         with self.subTest("A graph without edges fits independent spins by their log-odds"):

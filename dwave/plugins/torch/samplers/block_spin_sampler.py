@@ -422,7 +422,7 @@ class BlockSampler(TorchSampler):
         """
         if num_samples < 1:
             raise ValueError("`num_samples` should be a positive integer.")
-        batch_shape = self._validate_biases(linear, quadratic)
+        batch_shape = self.model.validate_biases(linear, quadratic)
         linear = linear.detach()
         coupling = self.model.symmetric_quadratic(quadratic.detach())
         state = self._random_spins(

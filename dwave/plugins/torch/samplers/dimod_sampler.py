@@ -224,7 +224,7 @@ class DimodSampler(TorchSampler):
             ``(*batch, num_reads, n_nodes)``, on the device of ``linear``.
         """
         model = self.model
-        batch_shape = self._validate_biases(linear, quadratic)
+        batch_shape = self.model.validate_biases(linear, quadratic)
         linear_cpu = linear.detach().reshape(-1, model.n_nodes).cpu()
         quadratic_cpu = quadratic.detach().reshape(-1, model.n_edges).cpu()
         results = [

@@ -334,9 +334,9 @@ class TestExpectation(unittest.TestCase):
             expectation(GRAPH, h, J, randspins(2, 4, 2), Mean())
         with self.assertRaisesRegex(ValueError, "At least two samples"):
             expectation(GRAPH, h, J, randspins(2, 1, 3), Mean())
-        with self.assertRaisesRegex(ValueError, "batched like spins"):
+        with self.assertRaisesRegex(ValueError, "batched like the biases"):
             expectation(GRAPH, torch.zeros(3, 3), torch.zeros(3, 3), spins, Mean())
-        with self.assertRaisesRegex(ValueError, "one bias per edge|edge biases"):
+        with self.assertRaisesRegex(ValueError, "one per edge"):
             expectation(GRAPH, h, torch.zeros(2), spins, Mean())
         with self.assertRaisesRegex(ValueError, "one row of values per model"):
             expectation(GRAPH, h, J, spins, lambda s: s.mean((-2, -1)))
@@ -418,9 +418,9 @@ class TestIsing(unittest.TestCase):
         linear, quadratic, spins = torch.zeros(2, 3), torch.zeros(2, 1), torch.ones(2, 5, 3)
         with self.assertRaisesRegex(ValueError, "linear"):
             ising(torch.zeros(2, 4), quadratic, spins)
-        with self.assertRaisesRegex(ValueError, "edge biases"):
+        with self.assertRaisesRegex(ValueError, "one per edge"):
             ising(linear, torch.zeros(2, 2), spins)
-        with self.assertRaisesRegex(ValueError, "batched like spins"):
+        with self.assertRaisesRegex(ValueError, "batched like the biases"):
             ising(linear, quadratic, torch.ones(3, 5, 3))
         with self.assertRaisesRegex(ValueError, r"spins must have shape \(\.\.\., M, 3\)"):
             ising(linear, quadratic, torch.ones(2, 5, 2))

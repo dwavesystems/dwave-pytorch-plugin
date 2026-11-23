@@ -34,7 +34,7 @@ class ConstantSampler(TorchSampler):
         return completed.reshape(*batch_shape, num_samples, -1)
 
     def sample_biases(self, linear, quadratic, num_samples=1):
-        batch_shape = self._validate_biases(linear, quadratic)
+        batch_shape = self.model.validate_biases(linear, quadratic)
         return torch.ones(*batch_shape, num_samples, self.model.n_nodes)
 
 
@@ -153,15 +153,17 @@ class TestTorchSampler(unittest.TestCase):
                 sampler._validate_conditional_input(torch.tensor([[0.5, 1.0, float("nan")]]))
 
     def test_validate_biases(self):
+        # Explicit biases are checked against the graph of the model by validate_biases
         sampler = ConstantSampler(self.model)
-        self.assertEqual(
-            (2, 5), tuple(sampler._validate_biases(torch.zeros(2, 5, 3), torch.zeros(2, 5, 2)))
-        )
-        self.assertEqual((), tuple(sampler._validate_biases(torch.zeros(3), torch.zeros(2))))
-        with self.assertRaisesRegex(ValueError, r"linear must have shape \(\.\.\., 3\)"):
-            sampler._validate_biases(torch.zeros(2, 4), torch.zeros(2, 2))
-        with self.assertRaisesRegex(ValueError, r"quadratic must have shape \(\.\.\., 2\)"):
-            sampler._validate_biases(torch.zeros(2, 3), torch.zeros(2))
+        samples = sampler.sample_biases(torch.zeros(2, 5, 3), torch.zeros(2, 5, 2))
+        self.assertEqual((2, 5, 1, 3), tuple(samples.shape))
+        self.assertEqual((1, 3), tuple(sampler.sample_biases(torch.zeros(3), torch.zeros(2)).shape))
+        with self.assertRaisesRegex(ValueError, "one per node"):
+            sampler.sample_biases(torch.zeros(2, 4), torch.zeros(2, 2))
+        with self.assertRaisesRegex(ValueError, "same batch of models"):
+            sampler.sample_biases(torch.zeros(2, 3), torch.zeros(2))
+        with self.assertRaisesRegex(ValueError, "one per edge"):
+            sampler.sample_biases(torch.zeros(2, 3), torch.zeros(2, 3))
 
 
 if __name__ == "__main__":

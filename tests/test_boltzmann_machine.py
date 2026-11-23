@@ -315,6 +315,7 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "not both"):
                 self.bm.effective_field(spins, quadratic=self.bm.quadratic, coupling=coupling)
+            torch.testing.assert_close(self.bm.effective_field(spins, dense=False), expected)
 
         with self.subTest("Explicit biases override the parameters"):
             torch.testing.assert_close(
