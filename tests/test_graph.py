@@ -229,7 +229,7 @@ class TestGraphIndex(unittest.TestCase):
             coupling = self.graph.symmetric_quadratic(QUADRATIC)
             with self.assertRaisesRegex(ValueError, "need `quadratic`"):
                 self.graph.effective_field(SPINS, linear=LINEAR, coupling=coupling, dense=False)
-            with self.assertRaisesRegex(ValueError, "Expected 4 edge biases"):
+            with self.assertRaisesRegex(ValueError, "one per edge"):
                 self.graph.effective_field(SPINS, linear=LINEAR, quadratic=torch.zeros(3), dense=False)
 
     def test_excitation_energies(self):

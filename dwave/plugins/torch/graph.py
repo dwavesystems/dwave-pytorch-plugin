@@ -273,37 +273,54 @@ class GraphIndex(torch.nn.Module):
             if dense is False:
                 raise ValueError("The scatters over the edges need `quadratic`, not `coupling`.")
             self._check_linear(linear, coupling.shape[:-2])
+            dense = True
         else:
             if quadratic is None:
                 raise ValueError("Either `quadratic` or `coupling` is required.")
-            if quadratic.shape[-1] != self.n_edges:
-                raise ValueError(f"Expected {self.n_edges} edge biases, got {quadratic.shape[-1]}.")
-            self._check_linear(linear, quadratic.shape[:-1])
+            self.validate_biases(linear, quadratic)
             if dense is None:
-                # The crossovers of the two paths measured on a GPU, see the docstring
-                crossover = 40 if quadratic.dtype == torch.float64 else 1500
-                dense = self.n_nodes <= 256 or self.n_nodes ** 2 <= crossover * self.n_edges
-            if dense:
-                coupling = self.symmetric_quadratic(quadratic)
+                dense = self._dense_is_cheaper(quadratic.dtype)
+
         x, squeeze = self._align_shapes(x, linear)
-        spins = torch.nan_to_num(x, nan=0.0)
-        fields = linear if linear.ndim == 1 else linear.unsqueeze(-2)
-        if idx is not None:
-            fields = fields[..., idx]
-        if coupling is not None:
-            fields = fields + spins @ (coupling if idx is None else coupling[..., :, idx])
+        spins = torch.nan_to_num(x, nan=0.0)  # unknown spins contribute nothing
+        fields = _per_model(linear) if idx is None else _per_model(linear)[..., idx]
+        if dense:
+            coupling = self.symmetric_quadratic(quadratic) if coupling is None else coupling
+            fields = fields + self._dense_interaction(spins, coupling, idx)
         else:
-            # Every edge adds its bias times the spin at one endpoint to the field at the other
-            edge_biases = quadratic if quadratic.ndim == 1 else quadratic.unsqueeze(-2)
-            scattered = torch.zeros_like(spins)
-            scattered = scattered.index_add(
-                -1, self.edge_idx_i, edge_biases * spins[..., self.edge_idx_j]
-            )
-            scattered = scattered.index_add(
-                -1, self.edge_idx_j, edge_biases * spins[..., self.edge_idx_i]
-            )
-            fields = fields + (scattered if idx is None else scattered[..., idx])
+            fields = fields + self._scattered_interaction(spins, quadratic, idx)
         return fields.squeeze(-2) if squeeze else fields
+
+    def _dense_is_cheaper(self, dtype: torch.dtype) -> bool:
+        """Whether the dense product beats the scatters over the edges for the effective fields.
+
+        The crossovers were measured on an NVIDIA RTX PRO 6000 Blackwell GPU (see
+        :meth:`effective_field`): graphs of up to 256 nodes always take the dense product, larger
+        ones when ``n_nodes ** 2`` is at most 40 times the number of edges in float64 and 1500
+        times in other dtypes.
+        """
+        crossover = 40 if dtype == torch.float64 else 1500
+        return self.n_nodes <= 256 or self.n_nodes ** 2 <= crossover * self.n_edges
+
+    @staticmethod
+    def _dense_interaction(
+        spins: torch.Tensor, coupling: torch.Tensor, idx: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The interaction part of the fields of the nodes ``idx`` (all nodes if ``None``) as the
+        product of the spins with the columns of the coupling matrix selected beforehand."""
+        return spins @ (coupling if idx is None else coupling[..., :, idx])
+
+    def _scattered_interaction(
+        self, spins: torch.Tensor, quadratic: torch.Tensor, idx: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The interaction part of the fields by two scatters over the edges: every edge adds its
+        bias times the spin at one endpoint to the field at the other. The fields of all nodes
+        are computed and those of ``idx`` (all nodes if ``None``) returned."""
+        edge_biases = _per_model(quadratic)
+        fields = torch.zeros_like(spins)
+        for i, j in ((self.edge_idx_i, self.edge_idx_j), (self.edge_idx_j, self.edge_idx_i)):
+            fields = fields.index_add(-1, i, edge_biases * spins[..., j])
+        return fields if idx is None else fields[..., idx]
 
     def excitation_energies(
         self,
@@ -423,3 +440,10 @@ class GraphIndex(torch.nn.Module):
         if linear.ndim > 1 and x.ndim == linear.ndim:
             return x.unsqueeze(-2), True
         return x, False
+
+
+def _per_model(biases: torch.Tensor) -> torch.Tensor:
+    """Biases of one model as they are; biases of a batch of models with a sample dimension
+    inserted after the batch dimensions, so that they broadcast against spins of shape
+    ``(*batch, M, n)``."""
+    return biases if biases.ndim == 1 else biases.unsqueeze(-2)
