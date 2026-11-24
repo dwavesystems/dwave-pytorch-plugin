@@ -29,9 +29,9 @@ class GraphIndex(torch.nn.Module):
     Quadratic biases are given *per edge*, as tensors of shape ``(..., n_edges)`` in the order of
     :attr:`edges`. Where a dense matrix product is the efficient computation, as in :meth:`energy`
     and, on all but large sparse graphs, :meth:`effective_field`, the coupling matrix is built on
-    the fly by :meth:`dense_quadratic` and discarded afterwards, so the per-edge biases are the
-    only representation that is stored, optimized and exchanged. The index tensors are
-    non-persistent buffers: they move with
+    the fly by :meth:`quadratic_matrix` and discarded afterwards, so the per-edge
+    biases are the only representation that is stored, optimized and exchanged. The index
+    tensors are non-persistent buffers: they move with
     :meth:`~torch.nn.Module.to` but, being derived from ``nodes`` and ``edges``, are not saved
     in :meth:`~torch.nn.Module.state_dict`, which holds parameters only. Modules defined on a
     graph, such as
@@ -78,6 +78,7 @@ class GraphIndex(torch.nn.Module):
         if len(self.node_to_idx) != self.n_nodes:
             raise ValueError("`nodes` contains duplicate entries.")
         try:
+            # Reshaped to two columns, which the tensor of an edgeless graph would lack
             endpoints = torch.tensor(
                 [[self.node_to_idx[u], self.node_to_idx[v]] for u, v in self.edges],
                 dtype=torch.long,
@@ -128,8 +129,10 @@ class GraphIndex(torch.nn.Module):
 
     # ------------------------------------------------------------------ coupling matrices --------
 
-    def dense_quadratic(self, quadratic: torch.Tensor) -> torch.Tensor:
-        """Build the dense coupling matrix :math:`J` of per-edge quadratic biases.
+    def quadratic_matrix(self, quadratic: torch.Tensor) -> torch.Tensor:
+        """The symmetric coupling matrix of per-edge quadratic biases, holding the bias of every
+        edge at both of its positions, so that row ``k`` holds the couplings of node ``k`` to
+        every other node.
 
         This is the single place where a dense matrix is made from the per-edge biases; callers
         build it right before a matrix product and let it go afterwards.
@@ -142,31 +145,17 @@ class GraphIndex(torch.nn.Module):
             ValueError: If the trailing dimension of ``quadratic`` is not the number of edges.
 
         Returns:
-            torch.Tensor: A strictly upper-triangular tensor of shape ``(..., n_nodes, n_nodes)``
-            holding the bias of edge ``k`` at ``[edge_idx_i[k], edge_idx_j[k]]`` and zeros
-            elsewhere.
+            torch.Tensor: A symmetric tensor of shape ``(..., n_nodes, n_nodes)`` with zero
+            diagonal.
         """
         if quadratic.shape[-1] != self.n_edges:
             raise ValueError(
                 f"Expected {self.n_edges} edge biases, got {quadratic.shape[-1]}."
             )
-        coupling = quadratic.new_zeros(*quadratic.shape[:-1], self.n_nodes, self.n_nodes)
-        coupling[..., self.edge_idx_i, self.edge_idx_j] = quadratic
-        return coupling
-
-    def symmetric_quadratic(self, quadratic: torch.Tensor) -> torch.Tensor:
-        """The symmetrized coupling matrix :math:`J + J^T` of per-edge quadratic biases, whose
-        row ``k`` holds the couplings of node ``k`` to every other node.
-
-        Args:
-            quadratic (torch.Tensor): Quadratic biases of the edges, of shape ``(..., n_edges)``.
-
-        Returns:
-            torch.Tensor: A symmetric tensor of shape ``(..., n_nodes, n_nodes)`` with zero
-            diagonal.
-        """
-        coupling = self.dense_quadratic(quadratic)
-        return coupling + coupling.mT
+        matrix = quadratic.new_zeros(*quadratic.shape[:-1], self.n_nodes, self.n_nodes)
+        matrix[..., self.edge_idx_i, self.edge_idx_j] = quadratic
+        matrix[..., self.edge_idx_j, self.edge_idx_i] = quadratic
+        return matrix
 
     # ------------------------------------------------------------------ Ising energies -----------
 
@@ -198,7 +187,7 @@ class GraphIndex(torch.nn.Module):
         biases, of shapes ``(*batch, n_nodes)`` and ``(*batch, n_edges)``, define one model per
         batch element and apply to spins of shape ``(*batch, M, n_nodes)``, i.e. ``M``
         configurations per model, or ``(*batch, n_nodes)``, one configuration per model. The
-        coupling matrices are built on the fly with :meth:`dense_quadratic`.
+        coupling matrices are built on the fly with :meth:`quadratic_matrix`.
 
         Args:
             x (torch.Tensor): Spins.
@@ -214,9 +203,13 @@ class GraphIndex(torch.nn.Module):
             torch.Tensor: Energies of shape ``x.shape[:-1]``.
         """
         self._check_linear(linear, quadratic.shape[:-1])
+        # x: (*batch, M, n_nodes) for batched biases, with the sample dimension inserted when
+        # the spins hold one configuration per model, or (..., n_nodes) for unbatched biases;
+        # matrix: (*batch, n_nodes, n_nodes), symmetric, so that the quadratic form counts every
+        # edge twice and is halved
         x, squeeze = self._align_shapes(x, linear)
-        coupling = self.dense_quadratic(quadratic)
-        energy = (x @ linear.unsqueeze(-1)).squeeze(-1) + ((x @ coupling) * x).sum(-1)
+        matrix = self.quadratic_matrix(quadratic)
+        energy = (x @ linear.unsqueeze(-1)).squeeze(-1) + 0.5 * ((x @ matrix) * x).sum(-1)
         return energy.squeeze(-1) if squeeze else energy
 
     def effective_field(
@@ -226,7 +219,7 @@ class GraphIndex(torch.nn.Module):
         linear: torch.Tensor,
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
-        coupling: torch.Tensor | None = None,
+        quadratic_matrix: torch.Tensor | None = None,
         dense: bool | None = None,
     ) -> torch.Tensor:
         r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes under given biases.
@@ -241,12 +234,14 @@ class GraphIndex(torch.nn.Module):
             x (torch.Tensor): Spins of shape ``(..., n_nodes)``; ``torch.nan`` marks unknown spins.
             linear (torch.Tensor): Linear biases.
             quadratic (torch.Tensor, optional): Quadratic biases of the edges, in the order of
-                :attr:`edges`. Required unless ``coupling`` is given.
+                :attr:`edges`. Required unless ``quadratic_matrix`` is given.
             idx (torch.Tensor, optional): Indices of the nodes whose fields are returned. If
                 ``None``, the fields of all nodes are returned. Defaults to ``None``.
-            coupling (torch.Tensor, optional): The :meth:`symmetric_quadratic` of ``quadratic``,
-                which a caller evaluating the fields of several blocks of nodes can pass to avoid
-                rebuilding it. Defaults to ``None``, i.e. it is built from ``quadratic``.
+            quadratic_matrix (torch.Tensor, optional): The :meth:`quadratic_matrix` of
+                ``quadratic``, given in its place. A caller that evaluates the fields repeatedly
+                for the same biases, such as for several blocks of nodes, should build it once
+                and pass it rather than have it rebuilt on every call. Defaults to ``None``,
+                i.e. it is built from ``quadratic``.
             dense (bool, optional): Whether to evaluate the fields with the dense coupling matrix
                 (``True``), which costs ``n_nodes ** 2`` multiply-adds per configuration, or by
                 two scatters over the edges (``False``), which touch every (configuration, edge)
@@ -256,27 +251,30 @@ class GraphIndex(torch.nn.Module):
                 NVIDIA RTX PRO 6000 Blackwell GPU, where float64 matrix products run at a 64th of
                 the float32 rate, with chunks of 2048 configurations, for 1024 to 8192 nodes and
                 with or without the backward pass; a device with full-rate float64 arithmetic
-                moves the float64 crossover up towards the float32 one. A given ``coupling``
+                moves the float64 crossover up towards the float32 one. A given ``quadratic_matrix``
                 implies the dense product.
 
         Raises:
-            ValueError: If neither or both of ``quadratic`` and ``coupling`` are given, ``coupling``
-                is given with ``dense=False``, ``quadratic`` does not hold one bias per edge,
-                ``linear`` does not hold one bias per node, or the biases are not batched alike.
+            ValueError: If neither or both of ``quadratic`` and ``quadratic_matrix`` are given,
+                ``quadratic_matrix`` is given with ``dense=False``, ``quadratic`` does not hold
+                one bias per edge, ``linear`` does not hold one bias per node, or the biases are
+                not batched alike.
 
         Returns:
             torch.Tensor: Effective fields of shape ``(..., n_nodes)`` or ``(..., len(idx))``.
         """
-        if coupling is not None:
+        if quadratic_matrix is not None:
             if quadratic is not None:
-                raise ValueError("Give either `quadratic` or `coupling`, not both.")
+                raise ValueError("Give either `quadratic` or `quadratic_matrix`, not both.")
             if dense is False:
-                raise ValueError("The scatters over the edges need `quadratic`, not `coupling`.")
-            self._check_linear(linear, coupling.shape[:-2])
+                raise ValueError(
+                    "The scatters over the edges need `quadratic`, not `quadratic_matrix`."
+                )
+            self._check_linear(linear, quadratic_matrix.shape[:-2])
             dense = True
         else:
             if quadratic is None:
-                raise ValueError("Either `quadratic` or `coupling` is required.")
+                raise ValueError("Either `quadratic` or `quadratic_matrix` is required.")
             self.validate_biases(linear, quadratic)
             if dense is None:
                 dense = self._dense_is_cheaper(quadratic.dtype)
@@ -285,8 +283,9 @@ class GraphIndex(torch.nn.Module):
         spins = torch.nan_to_num(x, nan=0.0)  # unknown spins contribute nothing
         fields = _per_model(linear) if idx is None else _per_model(linear)[..., idx]
         if dense:
-            coupling = self.symmetric_quadratic(quadratic) if coupling is None else coupling
-            fields = fields + self._dense_interaction(spins, coupling, idx)
+            if quadratic_matrix is None:
+                quadratic_matrix = self.quadratic_matrix(quadratic)
+            fields = fields + self._dense_interaction(spins, quadratic_matrix, idx)
         else:
             fields = fields + self._scattered_interaction(spins, quadratic, idx)
         return fields.squeeze(-2) if squeeze else fields
@@ -304,11 +303,11 @@ class GraphIndex(torch.nn.Module):
 
     @staticmethod
     def _dense_interaction(
-        spins: torch.Tensor, coupling: torch.Tensor, idx: torch.Tensor | None
+        spins: torch.Tensor, quadratic_matrix: torch.Tensor, idx: torch.Tensor | None
     ) -> torch.Tensor:
         """The interaction part of the fields of the nodes ``idx`` (all nodes if ``None``) as the
         product of the spins with the columns of the coupling matrix selected beforehand."""
-        return spins @ (coupling if idx is None else coupling[..., :, idx])
+        return spins @ (quadratic_matrix if idx is None else quadratic_matrix[..., :, idx])
 
     def _scattered_interaction(
         self, spins: torch.Tensor, quadratic: torch.Tensor, idx: torch.Tensor | None
@@ -329,7 +328,7 @@ class GraphIndex(torch.nn.Module):
         linear: torch.Tensor,
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
-        coupling: torch.Tensor | None = None,
+        quadratic_matrix: torch.Tensor | None = None,
         dense: bool | None = None,
     ) -> torch.Tensor:
         r"""Energies released by flipping single spins,
@@ -342,7 +341,12 @@ class GraphIndex(torch.nn.Module):
         result; the energy of an unknown spin (``torch.nan``) is ``torch.nan``.
         """
         fields = self.effective_field(
-            x, linear=linear, quadratic=quadratic, idx=idx, coupling=coupling, dense=dense
+            x,
+            linear=linear,
+            quadratic=quadratic,
+            idx=idx,
+            quadratic_matrix=quadratic_matrix,
+            dense=dense,
         )
         return 2.0 * (x if idx is None else x[..., idx]) * fields
 
@@ -408,7 +412,7 @@ class GraphIndex(torch.nn.Module):
             linear (torch.Tensor): Linear biases, expected to be of shape
                 ``(*batch_shape, n_nodes)``.
             batch_shape (torch.Size): Batch shape of the quadratic biases or of the couplings,
-                i.e. ``quadratic.shape[:-1]`` or ``coupling.shape[:-2]``.
+                i.e. ``quadratic.shape[:-1]`` or ``quadratic_matrix.shape[:-2]``.
 
         Raises:
             ValueError: If ``linear`` does not have shape ``(*batch_shape, n_nodes)``, in

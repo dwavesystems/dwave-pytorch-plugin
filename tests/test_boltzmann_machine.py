@@ -108,10 +108,10 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
             self.assertListEqual(bm.edge_idx_j.tolist(), [2, 3, 2, 3])
             self.assertEqual(2, bm.edge_to_idx[("a", "d")])
             self.assertEqual(2, bm.edge_to_idx[("d", "a")])
-            dense = bm.dense_quadratic(bm.quadratic)
-            self.assertEqual((4, 4), tuple(dense.shape))
-            self.assertEqual(3.0, dense[0, 2].item())
-            self.assertTrue(torch.equal(dense, dense.triu(1)))
+            matrix = bm.quadratic_matrix(bm.quadratic)
+            self.assertEqual((4, 4), tuple(matrix.shape))
+            self.assertEqual(3.0, matrix[0, 2].item())
+            self.assertEqual(3.0, matrix[2, 0].item())
 
         with self.subTest("Constructor weights"):
             w1, w2 = 13337.14, 4812.23
@@ -275,18 +275,15 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
 
     def test_coupling(self):
         bm = self.bm
-        dense = bm.dense_quadratic(bm.quadratic)
-        torch.testing.assert_close(dense[bm.edge_idx_i, bm.edge_idx_j], bm.quadratic)
-        self.assertEqual(4, int((dense != 0).sum()))
-        symmetric = bm.symmetric_quadratic(bm.quadratic)
-        torch.testing.assert_close(symmetric, symmetric.T)
-        torch.testing.assert_close(symmetric.diagonal(), torch.zeros(4))
-        torch.testing.assert_close(symmetric[bm.edge_idx_i, bm.edge_idx_j], bm.quadratic)
-        torch.testing.assert_close(symmetric, dense + dense.T)
+        matrix = bm.quadratic_matrix(bm.quadratic)
+        torch.testing.assert_close(matrix, matrix.T)
+        torch.testing.assert_close(matrix.diagonal(), torch.zeros(4))
+        torch.testing.assert_close(matrix[bm.edge_idx_i, bm.edge_idx_j], bm.quadratic)
+        torch.testing.assert_close(matrix[bm.edge_idx_j, bm.edge_idx_i], bm.quadratic)
+        self.assertEqual(8, int((matrix != 0).sum()))
 
         with self.subTest("Couplings of other quadratic biases"):
-            torch.testing.assert_close(bm.dense_quadratic(2 * bm.quadratic), 2 * dense)
-            torch.testing.assert_close(bm.symmetric_quadratic(2 * bm.quadratic), 2 * symmetric)
+            torch.testing.assert_close(bm.quadratic_matrix(2 * bm.quadratic), 2 * matrix)
 
         with self.subTest("Only the per-edge biases are stored"):
             self.assertEqual(bm.n_nodes + bm.n_edges, sum(p.numel() for p in bm.parameters()))
@@ -308,13 +305,13 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
             torch.testing.assert_close(self.bm.effective_field(spins, idx=idx), expected[:, [2, 0]])
 
         with self.subTest("Precomputed coupling matrix"):
-            coupling = self.bm.symmetric_quadratic(self.bm.quadratic)
-            torch.testing.assert_close(self.bm.effective_field(spins, coupling=coupling), expected)
+            coupling = self.bm.quadratic_matrix(self.bm.quadratic)
+            torch.testing.assert_close(self.bm.effective_field(spins, quadratic_matrix=coupling), expected)
             torch.testing.assert_close(
-                self.bm.effective_field(spins, idx=idx, coupling=coupling), expected[:, [2, 0]]
+                self.bm.effective_field(spins, idx=idx, quadratic_matrix=coupling), expected[:, [2, 0]]
             )
             with self.assertRaisesRegex(ValueError, "not both"):
-                self.bm.effective_field(spins, quadratic=self.bm.quadratic, coupling=coupling)
+                self.bm.effective_field(spins, quadratic=self.bm.quadratic, quadratic_matrix=coupling)
             torch.testing.assert_close(self.bm.effective_field(spins, dense=False), expected)
 
         with self.subTest("Explicit biases override the parameters"):

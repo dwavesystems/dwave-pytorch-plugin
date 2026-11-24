@@ -378,17 +378,17 @@ class TestIsing(unittest.TestCase):
             ising.edge_to_idx,
         )
 
-    def test_dense_quadratic(self):
+    def test_quadratic_matrix(self):
         ising = Ising("abc", [("b", "a"), ("a", "c"), ("b", "c")])
         per_edge = torch.tensor([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]])
-        dense = ising.dense_quadratic(per_edge)
-        self.assertEqual((2, 3, 3), tuple(dense.shape))
-        torch.testing.assert_close(dense[0], torch.tensor([[0.0, 1.0, 2.0],
-                                                           [0.0, 0.0, 3.0],
-                                                           [0.0, 0.0, 0.0]]))
-        torch.testing.assert_close(dense[..., ising.edge_idx_i, ising.edge_idx_j], per_edge)
+        matrix = ising.quadratic_matrix(per_edge)
+        self.assertEqual((2, 3, 3), tuple(matrix.shape))
+        torch.testing.assert_close(matrix[0], torch.tensor([[0.0, 1.0, 2.0],
+                                                            [1.0, 0.0, 3.0],
+                                                            [2.0, 3.0, 0.0]]))
+        torch.testing.assert_close(matrix[..., ising.edge_idx_i, ising.edge_idx_j], per_edge)
         with self.assertRaisesRegex(ValueError, "Expected 3 edge biases"):
-            ising.dense_quadratic(torch.zeros(2, 2))
+            ising.quadratic_matrix(torch.zeros(2, 2))
 
     def test_invalid_graph(self):
         with self.assertRaisesRegex(ValueError, "Self-loops"):

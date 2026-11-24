@@ -55,10 +55,10 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
     :attr:`quadratic`, in the order of :attr:`edges`. Whenever a computation is a matrix
     product---energies, effective fields for sampling and batch statistics for learning---the
     coupling matrix is built on the fly from the per-edge biases (see
-    :meth:`~dwave.plugins.torch.graph.GraphIndex.dense_quadratic`) and discarded afterwards. The
-    computations are therefore dense and fast on GPUs, while the parameters, their gradients and
-    the state of optimizers have exactly one entry per node and per edge, independent of the
-    orientation and order of the edge list.
+    :meth:`~dwave.plugins.torch.graph.GraphIndex.quadratic_matrix`) and discarded
+    afterwards. The computations are therefore dense and fast on GPUs, while the parameters,
+    their gradients and the state of optimizers have exactly one entry per node and per edge,
+    independent of the orientation and order of the edge list.
 
     The quadratic biases are initialized at random with standard deviations that depend on the
     connectivity of the graph: the bias of edge :math:`(u, v)` is drawn from a Gaussian with mean
@@ -260,7 +260,7 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         linear: torch.Tensor | None = None,
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
-        coupling: torch.Tensor | None = None,
+        quadratic_matrix: torch.Tensor | None = None,
         dense: bool | None = None,
     ) -> torch.Tensor:
         r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes.
@@ -282,8 +282,8 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
                 the model's :attr:`quadratic`, possibly a batch of them.
             idx (torch.Tensor, optional): Indices of the nodes whose fields are returned. If
                 ``None``, the fields of all nodes are returned. Defaults to ``None``.
-            coupling (torch.Tensor, optional): The
-                :meth:`~dwave.plugins.torch.graph.GraphIndex.symmetric_quadratic` matrix of the
+            quadratic_matrix (torch.Tensor, optional): The
+                :meth:`~dwave.plugins.torch.graph.GraphIndex.quadratic_matrix` of the
                 quadratic biases, which a caller evaluating the fields of several blocks of nodes
                 can pass to avoid rebuilding it. Defaults to ``None``, i.e. it is built.
             dense (bool, optional): Whether to use the dense coupling matrix or the scatters over
@@ -294,17 +294,22 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
             ValueError: If explicitly given biases do not hold one bias per node or per edge, are
                 not batched like the biases they are combined with, e.g. a batch of ``linear``
                 biases with the model's single set of quadratic biases, or both ``quadratic``
-                and ``coupling`` are given.
+                and ``quadratic_matrix`` are given.
 
         Returns:
             torch.Tensor: Effective fields of shape (..., N) or (..., ``len(idx)``).
         """
         if linear is None:
             linear = self.linear
-        if quadratic is None and coupling is None:
+        if quadratic is None and quadratic_matrix is None:
             quadratic = self.quadratic
         return super().effective_field(
-            x, linear=linear, quadratic=quadratic, idx=idx, coupling=coupling, dense=dense
+            x,
+            linear=linear,
+            quadratic=quadratic,
+            idx=idx,
+            quadratic_matrix=quadratic_matrix,
+            dense=dense,
         )
 
     def sufficient_statistics(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

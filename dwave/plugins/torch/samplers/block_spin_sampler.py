@@ -321,7 +321,7 @@ class BlockSampler(TorchSampler):
         beta: float | torch.Tensor,
         x: torch.Tensor,
         linear: torch.Tensor,
-        coupling: torch.Tensor,
+        quadratic_matrix: torch.Tensor,
         clamp_mask: torch.Tensor | None = None,
         clamped_values: torch.Tensor | None = None,
     ) -> None:
@@ -332,8 +332,8 @@ class BlockSampler(TorchSampler):
             x (torch.Tensor): Spins to update, shape ``(..., n_nodes)``; for batched biases,
                 ``(*batch, M, n_nodes)``.
             linear (torch.Tensor): Linear biases, shape ``(n_nodes,)`` or ``(*batch, n_nodes)``.
-            coupling (torch.Tensor): The symmetric coupling matrix of the quadratic biases, shape
-                ``(n_nodes, n_nodes)`` or ``(*batch, n_nodes, n_nodes)``.
+            quadratic_matrix (torch.Tensor): The symmetric coupling matrix of the quadratic biases,
+                shape ``(n_nodes, n_nodes)`` or ``(*batch, n_nodes, n_nodes)``.
             clamp_mask (torch.Tensor, optional): Boolean tensor of the shape of ``x`` that is
                 ``True`` where spins are clamped to ``clamped_values``.
             clamped_values (torch.Tensor, optional): Values of the clamped spins; only read where
@@ -342,7 +342,7 @@ class BlockSampler(TorchSampler):
         gibbs = self.proposal_acceptance_criteria == "Gibbs"
         for block in self.partition:
             effective_field = self.model.effective_field(
-                x, linear=linear, coupling=coupling, idx=block
+                x, linear=linear, quadratic_matrix=quadratic_matrix, idx=block
             )
             if gibbs:
                 self._gibbs_update(beta, block, effective_field, x)
@@ -379,10 +379,10 @@ class BlockSampler(TorchSampler):
             of shape ``(..., num_samples, n_nodes)``.
         """
         model = self._require_model()
-        linear, coupling = model.linear, model.symmetric_quadratic(model.quadratic)
+        linear, quadratic_matrix = model.linear, model.quadratic_matrix(model.quadratic)
         if x is None:
             for beta in self.schedule:
-                self._step(beta, self.state, linear, coupling)
+                self._step(beta, self.state, linear, quadratic_matrix)
             return self.state.clone()
 
         if num_samples < 1:
@@ -394,7 +394,7 @@ class BlockSampler(TorchSampler):
         random_spins = self._random_spins(*x.shape, device=x.device, dtype=x.dtype)
         state = torch.where(clamp_mask, x, random_spins)
         for beta in self.schedule:
-            self._step(beta, state, linear, coupling, clamp_mask, x)
+            self._step(beta, state, linear, quadratic_matrix, clamp_mask, x)
         return state.reshape(*batch_shape, num_samples, model.n_nodes)
 
     @torch.no_grad()
@@ -424,10 +424,10 @@ class BlockSampler(TorchSampler):
             raise ValueError("`num_samples` should be a positive integer.")
         batch_shape = self.model.validate_biases(linear, quadratic)
         linear = linear.detach()
-        coupling = self.model.symmetric_quadratic(quadratic.detach())
+        quadratic_matrix = self.model.quadratic_matrix(quadratic.detach())
         state = self._random_spins(
             *batch_shape, num_samples, self.model.n_nodes, device=linear.device, dtype=linear.dtype
         )
         for beta in self.schedule:
-            self._step(beta, state, linear, coupling)
+            self._step(beta, state, linear, quadratic_matrix)
         return state

@@ -233,7 +233,7 @@ class TestBlockSampler(unittest.TestCase):
         model = five_cycle_with_chord()
         sampler = BlockSampler(model, None, 1, [1.0], criterion)
         linear, quadratic = model.linear.detach(), model.quadratic.detach()
-        coupling = model.symmetric_quadratic(model.quadratic).detach()
+        coupling = model.quadratic_matrix(model.quadratic).detach()
 
         x = SPINS.clone()
         with RecordedBernoulli() as bernoulli:
@@ -269,7 +269,7 @@ class TestBlockSampler(unittest.TestCase):
 
             bss2 = BlockSampler(grbm, crayon, 10, [1.0], pac, seed=1)
             for beta in schedule:
-                bss2._step(beta, bss2.state, grbm.linear, grbm.symmetric_quadratic(grbm.quadratic))
+                bss2._step(beta, bss2.state, grbm.linear, grbm.quadratic_matrix(grbm.quadratic))
 
             self.assertListEqual(bss1.state.tolist(), bss2.state.tolist())
             self.assertListEqual(samples.tolist(), bss1.state.tolist())
