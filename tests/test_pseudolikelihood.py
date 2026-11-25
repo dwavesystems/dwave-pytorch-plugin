@@ -26,6 +26,7 @@ import unittest
 
 import dimod
 import torch
+import torch.nn.functional as F
 from dwave.system.temperatures import maximum_pseudolikelihood as mpl
 from dwave.system.temperatures import maximum_pseudolikelihood_temperature as mple
 
@@ -50,19 +51,21 @@ SPINS = torch.tensor([[1.0, 1.0, 1.0, 1.0],
                       [1.0, -1.0, 1.0, -1.0],
                       [1.0, 1.0, -1.0, -1.0]], dtype=torch.float64)
 # The excitation energies 2 s_k theta_k of the four configurations, theta_k = h_k + sum_l J_kl s_l
-# being the effective fields (4, -5, 9, -2), (-2, 1, -3, 2), (4, 3, 3, 6) and (-2, 1, 5, -6), and
-# their negative log-pseudolikelihoods, the sums of softplus over the energies
+# being the effective fields (4, -5, 9, -2), (-2, 1, -3, 2), (4, 3, 3, 6) and (-2, 1, 5, -6)
 EXCITATIONS = torch.tensor([[8.0, -10.0, 18.0, -4.0],
                             [4.0, -2.0, 6.0, -4.0],
                             [8.0, -6.0, 6.0, -12.0],
                             [-4.0, 2.0, -10.0, 12.0]], dtype=torch.float64)
-NLPL = torch.tensor([26.0185307484, 10.1657035520, 14.0052929208, 14.1451294821],
-                    dtype=torch.float64)
-# A second model with the biases negated and the couplings doubled, under which the third and the
-# fourth configuration have excitation energies (10, -24, -6, -24) and (-14, 16, -2, 24)
+# The negative log-pseudolikelihood of a configuration is the sum over its spins of the softplus
+# of their excitation energies
+NLPL = F.softplus(EXCITATIONS).sum(-1)
+# A second model with the biases negated and the couplings doubled, and the excitation energies
+# of the third and the fourth configuration under it
 LINEAR_2 = torch.stack([LINEAR, -LINEAR])
 QUADRATIC_2 = torch.stack([QUADRATIC, 2 * QUADRATIC])
-NLPL_2 = torch.tensor([10.0025210841, 40.1269289551], dtype=torch.float64)
+EXCITATIONS_2 = torch.tensor([[10.0, -24.0, -6.0, -24.0],
+                              [-14.0, 16.0, -2.0, 24.0]], dtype=torch.float64)
+NLPL_2 = F.softplus(EXCITATIONS_2).sum(-1)
 # Milder planted biases for the fits, whose Boltzmann distribution spreads over every
 # configuration, with the energies of the 16 configurations in the order of STATES, all spins
 # down first: for that one, -(0.25 - 0.5 + 0.75) + (0.5 - 0.25 + 0.75 - 1) = -0.5
