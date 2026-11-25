@@ -192,39 +192,39 @@ class TestGraphIndex(unittest.TestCase):
             self.graph.effective_field(spins, linear=LINEAR_2, quadratic=QUADRATIC_2, quadratic_matrix=coupling)
 
     def test_effective_field_scatter(self):
-        # The scatters over the edges give the fields of the dense product, with their gradients
-        dense = self.graph.effective_field(SPINS, linear=LINEAR, quadratic=QUADRATIC, dense=True)
-        scattered = self.graph.effective_field(SPINS, linear=LINEAR, quadratic=QUADRATIC, dense=False)
+        # Per-edge biases take the scatters over the edges, which give the fields of the dense
+        # product with the matrix of the biases, with their gradients
+        matrix = self.graph.quadratic_matrix(QUADRATIC)
+        dense = self.graph.effective_field(SPINS, linear=LINEAR, quadratic_matrix=matrix)
+        scattered = self.graph.effective_field(SPINS, linear=LINEAR, quadratic=QUADRATIC)
         torch.testing.assert_close(scattered, dense)
         torch.testing.assert_close(scattered[2], FIELDS_THIRD)
 
         with self.subTest("A batch of models, a subset of nodes and unknown spins"):
             spins = SPINS[2].expand(2, 3, 4).clone()
             spins[:, 1, 1] = torch.nan
+            matrix = self.graph.quadratic_matrix(QUADRATIC_2)
             for kwargs in (dict(), dict(idx=torch.tensor([2, 0]))):
                 torch.testing.assert_close(
-                    self.graph.effective_field(
-                        spins, linear=LINEAR_2, quadratic=QUADRATIC_2, dense=False, **kwargs
-                    ),
-                    self.graph.effective_field(
-                        spins, linear=LINEAR_2, quadratic=QUADRATIC_2, dense=True, **kwargs
-                    ),
+                    self.graph.effective_field(spins, linear=LINEAR_2, quadratic=QUADRATIC_2, **kwargs),
+                    self.graph.effective_field(spins, linear=LINEAR_2, quadratic_matrix=matrix, **kwargs),
                 )
 
         with self.subTest("The gradients with respect to the biases agree"):
             grads = []
             for dense in (True, False):
                 linear, quadratic = LINEAR.clone().requires_grad_(), QUADRATIC.clone().requires_grad_()
-                fields = self.graph.effective_field(SPINS, linear=linear, quadratic=quadratic, dense=dense)
+                if dense:
+                    couplings = dict(quadratic_matrix=self.graph.quadratic_matrix(quadratic))
+                else:
+                    couplings = dict(quadratic=quadratic)
+                fields = self.graph.effective_field(SPINS, linear=linear, **couplings)
                 grads.append(torch.autograd.grad((fields * SPINS).sum(), (linear, quadratic)))
             torch.testing.assert_close(grads[0], grads[1])
 
-        with self.subTest("A coupling matrix is the dense path"):
-            coupling = self.graph.quadratic_matrix(QUADRATIC)
-            with self.assertRaisesRegex(ValueError, "need `quadratic`"):
-                self.graph.effective_field(SPINS, linear=LINEAR, quadratic_matrix=coupling, dense=False)
+        with self.subTest("Per-edge biases are checked"):
             with self.assertRaisesRegex(ValueError, "one per edge"):
-                self.graph.effective_field(SPINS, linear=LINEAR, quadratic=torch.zeros(3), dense=False)
+                self.graph.effective_field(SPINS, linear=LINEAR, quadratic=torch.zeros(3))
 
     def test_excitation_energies(self):
         # Twice the spin times its field: 2 * (1, -1, 1, -1) * (4, 3, 3, 6) for the third configuration
@@ -240,7 +240,7 @@ class TestGraphIndex(unittest.TestCase):
 
         with self.subTest("The arguments of effective_field"):
             batched = self.graph.excitation_energies(
-                SPINS[2].expand(2, 4), linear=LINEAR_2, quadratic=QUADRATIC_2, idx=torch.tensor([3]), dense=False
+                SPINS[2].expand(2, 4), linear=LINEAR_2, quadratic=QUADRATIC_2, idx=torch.tensor([3])
             )
             torch.testing.assert_close(batched, torch.tensor([[-12.0], [-24.0]]))
 

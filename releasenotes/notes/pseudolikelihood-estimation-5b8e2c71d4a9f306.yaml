@@ -20,9 +20,10 @@ features:
     its derivative from zero, which converges monotonically, for a batch of models at once, with
     the sandwich standard error and the exact ``±inf`` limits of a sample without excitations or
     without relaxed spins; it returns an ``InverseTemperatureFit``. ``GraphIndex.effective_field``
-    gains the keyword ``dense``: ``True`` for the dense coupling matrix, ``False`` for two scatters
-    over the edges, which touch every (configuration, edge) pair once, and ``None`` (the default)
-    for whichever is cheaper by crossovers measured on a GPU; the three functions pass it on.
+    evaluates the fields of per-edge ``quadratic`` biases by two scatters over the edges, which
+    touch every (configuration, edge) pair once, and those of a precomputed ``quadratic_matrix``
+    by the dense product; the three functions choose with their ``dense`` argument, by default
+    whichever is cheaper by crossovers measured on a GPU.
     ``GraphIndex.excitation_energies`` are the energies released by single spin flips, twice the
     spin times its effective field, and ``GraphIndex.validate_biases`` and ``validate_spins`` are
     the checks of biases and spins against a graph that the package shares.

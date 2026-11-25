@@ -28,10 +28,11 @@ class GraphIndex(torch.nn.Module):
     Nodes are indexed by their position in ``nodes`` and edges by their position in ``edges``.
     Quadratic biases are given *per edge*, as tensors of shape ``(..., n_edges)`` in the order of
     :attr:`edges`. Where a dense matrix product is the efficient computation, as in :meth:`energy`
-    and, on all but large sparse graphs, :meth:`effective_field`, the coupling matrix is built on
-    the fly by :meth:`quadratic_matrix` and discarded afterwards, so the per-edge
-    biases are the only representation that is stored, optimized and exchanged. The index
-    tensors are non-persistent buffers: they move with
+    and :meth:`effective_field` given a :meth:`quadratic_matrix`, the coupling matrix is built on
+    the fly and discarded afterwards, so the per-edge biases are the only representation that is
+    stored, optimized and exchanged; given per-edge biases, :meth:`effective_field` scatters over
+    the edges instead, which is cheaper on large sparse graphs. The index tensors are
+    non-persistent buffers: they move with
     :meth:`~torch.nn.Module.to` but, being derived from ``nodes`` and ``edges``, are not saved
     in :meth:`~torch.nn.Module.state_dict`, which holds parameters only. Modules defined on a
     graph, such as
@@ -220,7 +221,6 @@ class GraphIndex(torch.nn.Module):
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
         quadratic_matrix: torch.Tensor | None = None,
-        dense: bool | None = None,
     ) -> torch.Tensor:
         r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes under given biases.
 
@@ -234,31 +234,21 @@ class GraphIndex(torch.nn.Module):
             x (torch.Tensor): Spins of shape ``(..., n_nodes)``; ``torch.nan`` marks unknown spins.
             linear (torch.Tensor): Linear biases.
             quadratic (torch.Tensor, optional): Quadratic biases of the edges, in the order of
-                :attr:`edges`. Required unless ``quadratic_matrix`` is given.
+                :attr:`edges`, evaluated by two scatters over the edges, which touch every
+                (configuration, edge) pair once. Required unless ``quadratic_matrix`` is given.
             idx (torch.Tensor, optional): Indices of the nodes whose fields are returned. If
                 ``None``, the fields of all nodes are returned. Defaults to ``None``.
-            quadratic_matrix (torch.Tensor, optional): The :meth:`quadratic_matrix` of
-                ``quadratic``, given in its place. A caller that evaluates the fields repeatedly
-                for the same biases, such as for several blocks of nodes, should build it once
-                and pass it rather than have it rebuilt on every call. Defaults to ``None``,
-                i.e. it is built from ``quadratic``.
-            dense (bool, optional): Whether to evaluate the fields with the dense coupling matrix
-                (``True``), which costs ``n_nodes ** 2`` multiply-adds per configuration, or by
-                two scatters over the edges (``False``), which touch every (configuration, edge)
-                pair once. Defaults to ``None``: the dense product for graphs of up to 256 nodes
-                and whenever ``n_nodes ** 2 <= 40 * n_edges`` in float64 or
-                ``n_nodes ** 2 <= 1500 * n_edges`` in other dtypes, the crossovers measured on an
-                NVIDIA RTX PRO 6000 Blackwell GPU, where float64 matrix products run at a 64th of
-                the float32 rate, with chunks of 2048 configurations, for 1024 to 8192 nodes and
-                with or without the backward pass; a device with full-rate float64 arithmetic
-                moves the float64 crossover up towards the float32 one. A given ``quadratic_matrix``
-                implies the dense product.
+            quadratic_matrix (torch.Tensor, optional): The :meth:`quadratic_matrix` of the
+                biases, given in place of ``quadratic`` and evaluated by the dense product, which
+                costs ``n_nodes ** 2`` multiply-adds per configuration and is the cheaper path on
+                all but large sparse graphs. A caller that evaluates the fields repeatedly for the
+                same biases, such as for several blocks of nodes, should build it once and pass
+                it. Defaults to ``None``.
 
         Raises:
             ValueError: If neither or both of ``quadratic`` and ``quadratic_matrix`` are given,
-                ``quadratic_matrix`` is given with ``dense=False``, ``quadratic`` does not hold
-                one bias per edge, ``linear`` does not hold one bias per node, or the biases are
-                not batched alike.
+                ``quadratic`` does not hold one bias per edge, ``linear`` does not hold one bias
+                per node, or the biases are not batched alike.
 
         Returns:
             torch.Tensor: Effective fields of shape ``(..., n_nodes)`` or ``(..., len(idx))``.
@@ -266,40 +256,20 @@ class GraphIndex(torch.nn.Module):
         if quadratic_matrix is not None:
             if quadratic is not None:
                 raise ValueError("Give either `quadratic` or `quadratic_matrix`, not both.")
-            if dense is False:
-                raise ValueError(
-                    "The scatters over the edges need `quadratic`, not `quadratic_matrix`."
-                )
             self._check_linear(linear, quadratic_matrix.shape[:-2])
-            dense = True
         else:
             if quadratic is None:
                 raise ValueError("Either `quadratic` or `quadratic_matrix` is required.")
             self.validate_biases(linear, quadratic)
-            if dense is None:
-                dense = self._dense_is_cheaper(quadratic.dtype)
 
         x, squeeze = self._align_shapes(x, linear)
         spins = torch.nan_to_num(x, nan=0.0)  # unknown spins contribute nothing
         fields = _per_model(linear) if idx is None else _per_model(linear)[..., idx]
-        if dense:
-            if quadratic_matrix is None:
-                quadratic_matrix = self.quadratic_matrix(quadratic)
+        if quadratic_matrix is not None:
             fields = fields + self._dense_interaction(spins, quadratic_matrix, idx)
         else:
             fields = fields + self._scattered_interaction(spins, quadratic, idx)
         return fields.squeeze(-2) if squeeze else fields
-
-    def _dense_is_cheaper(self, dtype: torch.dtype) -> bool:
-        """Whether the dense product beats the scatters over the edges for the effective fields.
-
-        The crossovers were measured on an NVIDIA RTX PRO 6000 Blackwell GPU (see
-        :meth:`effective_field`): graphs of up to 256 nodes always take the dense product, larger
-        ones when ``n_nodes ** 2`` is at most 40 times the number of edges in float64 and 1500
-        times in other dtypes.
-        """
-        crossover = 40 if dtype == torch.float64 else 1500
-        return self.n_nodes <= 256 or self.n_nodes ** 2 <= crossover * self.n_edges
 
     @staticmethod
     def _dense_interaction(
@@ -329,7 +299,6 @@ class GraphIndex(torch.nn.Module):
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
         quadratic_matrix: torch.Tensor | None = None,
-        dense: bool | None = None,
     ) -> torch.Tensor:
         r"""Energies released by flipping single spins,
         :math:`\epsilon_k(s) = E(s) - E(s^{(k)}) = 2 s_k h^{\text{eff}}_k(s)`, :math:`s^{(k)}`
@@ -346,7 +315,6 @@ class GraphIndex(torch.nn.Module):
             quadratic=quadratic,
             idx=idx,
             quadratic_matrix=quadratic_matrix,
-            dense=dense,
         )
         return 2.0 * (x if idx is None else x[..., idx]) * fields
 

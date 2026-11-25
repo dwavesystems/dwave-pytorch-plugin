@@ -261,7 +261,6 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
         quadratic_matrix: torch.Tensor | None = None,
-        dense: bool | None = None,
     ) -> torch.Tensor:
         r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes.
 
@@ -279,16 +278,15 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
                 :attr:`linear`, possibly a batch of them (see
                 :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`).
             quadratic (torch.Tensor, optional): Quadratic biases of the edges to use instead of
-                the model's :attr:`quadratic`, possibly a batch of them.
+                the model's :attr:`quadratic`, possibly a batch of them, evaluated by the scatters
+                over the edges of the base method.
             idx (torch.Tensor, optional): Indices of the nodes whose fields are returned. If
                 ``None``, the fields of all nodes are returned. Defaults to ``None``.
             quadratic_matrix (torch.Tensor, optional): The
                 :meth:`~dwave.plugins.torch.graph.GraphIndex.quadratic_matrix` of the
                 quadratic biases, which a caller evaluating the fields of several blocks of nodes
-                can pass to avoid rebuilding it. Defaults to ``None``, i.e. it is built.
-            dense (bool, optional): Whether to use the dense coupling matrix or the scatters over
-                the edges (see :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`).
-                Defaults to ``None``, whichever is cheaper.
+                can pass to avoid rebuilding it. Defaults to ``None``: when ``quadratic`` is not
+                given either, the matrix of the model's own biases, i.e. the dense product.
 
         Raises:
             ValueError: If explicitly given biases do not hold one bias per node or per edge, are
@@ -302,14 +300,13 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         if linear is None:
             linear = self.linear
         if quadratic is None and quadratic_matrix is None:
-            quadratic = self.quadratic
+            quadratic_matrix = self.quadratic_matrix(self.quadratic)
         return super().effective_field(
             x,
             linear=linear,
             quadratic=quadratic,
             idx=idx,
             quadratic_matrix=quadratic_matrix,
-            dense=dense,
         )
 
     def sufficient_statistics(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -55,9 +55,10 @@ fitted. Degenerate data, a node whose spin is constant across the sample or an e
 endpoint product is, send the joint estimate to infinity along that coordinate, as logistic
 regression diverges on separable data; the pure fit refuses such data, and the penalties ``l1``
 and ``l2`` of :func:`fit_pseudolikelihood` bound the estimate for any data. The effective fields
-are those of :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`, whose ``dense``
-keyword every function passes on: the dense product with the coupling matrix of the graph, or two
-scatters over the edges on large sparse graphs, by default whichever is cheaper.
+are those of :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`, by the dense product
+with the :meth:`~dwave.plugins.torch.graph.GraphIndex.quadratic_matrix` of the biases or by two
+scatters over the edges; the ``dense`` argument of every function chooses, by default whichever is
+cheaper.
 """
 from __future__ import annotations
 
@@ -86,6 +87,38 @@ __all__ = [
 def _validate_chunk(sample_chunk: int | None) -> None:
     if sample_chunk is not None and sample_chunk < 1:
         raise ValueError(f"sample_chunk must be a positive int or None, got {sample_chunk}.")
+
+
+def _dense_is_cheaper(graph: GraphIndex, dtype: torch.dtype) -> bool:
+    """Whether the dense product of the effective fields beats the scatters over the edges.
+
+    The scatters touch every (configuration, edge) pair once and are bound by memory bandwidth,
+    while the dense product does ``n_nodes ** 2`` multiply-adds per configuration at the matrix
+    throughput of the device, so the product wins while ``n_nodes ** 2`` is within a multiple of
+    the number of edges set by the ratio of the two rates. Measured on an NVIDIA RTX PRO 6000
+    Blackwell GPU with chunks of 2048 configurations, the two paths take the same time at
+    ``n_nodes ** 2 / n_edges`` of about 40 in float64, whose matrix rate is a 64th of the float32
+    one on this class of device, and of about 1500 in float32, independently of the size between
+    1024 and 8192 nodes and with or without the backward pass; graphs of up to 256 nodes always
+    take the dense product, where both paths take well under a millisecond per chunk. A device
+    with full-rate float64 arithmetic moves the float64 crossover up towards the float32 one.
+    """
+    crossover = 40 if dtype == torch.float64 else 1500
+    return graph.n_nodes <= 256 or graph.n_nodes ** 2 <= crossover * graph.n_edges
+
+
+def _couplings(
+    graph: GraphIndex, linear: torch.Tensor, quadratic: torch.Tensor, dense: bool | None
+) -> dict[str, torch.Tensor]:
+    """The keyword argument carrying the couplings to
+    :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`: the ``quadratic_matrix`` of
+    the biases for the dense product or the per-edge biases for the scatters over the edges, as
+    ``dense`` says or, when it is ``None``, whichever is cheaper."""
+    if dense is None:
+        dense = _dense_is_cheaper(graph, linear.dtype)
+    if dense:
+        return {"quadratic_matrix": graph.quadratic_matrix(quadratic)}
+    return {"quadratic": quadratic}
 
 
 # ---------------------------------------------------------------------- the objective -------------
@@ -125,10 +158,12 @@ def negative_log_pseudolikelihood(
             ``(..., M, n_nodes)`` for a single model.
         reduction (str): ``"mean"`` (default) or ``"sum"`` over the ``M`` configurations of
             each model, or ``"none"`` for the value of every configuration.
-        dense (bool, optional): Passed on to
-            :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`: ``True`` for the dense
-            coupling matrix, ``False`` for the scatters over the edges, ``None`` (default) for
-            whichever is cheaper.
+        dense (bool, optional): Whether to evaluate the effective fields by the dense product
+            with the :meth:`~dwave.plugins.torch.graph.GraphIndex.quadratic_matrix` of the biases
+            (``True``) or by the scatters over the edges (``False``). Defaults to ``None``:
+            whichever is cheaper by crossovers measured on a GPU, the dense product for graphs of
+            up to 256 nodes and whenever ``n_nodes ** 2`` is at most 40 times the number of edges
+            in float64 and 1500 times in other dtypes.
 
     Raises:
         ValueError: If the biases do not hold one bias per node and per edge or are not batched
@@ -145,7 +180,8 @@ def negative_log_pseudolikelihood(
     spins = spins.to(device=linear.device, dtype=linear.dtype)
     # The conditional probability of a spin is the sigmoid of minus its excitation energy, so
     # its negative log is the softplus of the excitation energy
-    excitations = graph.excitation_energies(spins, linear=linear, quadratic=quadratic, dense=dense)
+    couplings = _couplings(graph, linear, quadratic, dense)
+    excitations = graph.excitation_energies(spins, linear=linear, **couplings)
     values = F.softplus(excitations).sum(-1)
     if reduction == "mean":
         return values.mean(-1)
@@ -272,10 +308,12 @@ def fit_pseudolikelihood(
         l1 (float): Strength of the Laplace (lasso) penalty. Defaults to 0.
         l2 (float): Strength of the Gaussian (ridge) penalty. Defaults to 0; the pure maximum
             pseudolikelihood estimate, which refuses degenerate data.
-        dense (bool, optional): Passed on to
-            :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`: ``True`` for the dense
-            coupling matrix, ``False`` for the scatters over the edges, ``None`` (default) for
-            whichever is cheaper.
+        dense (bool, optional): Whether to evaluate the effective fields by the dense product
+            with the :meth:`~dwave.plugins.torch.graph.GraphIndex.quadratic_matrix` of the biases
+            (``True``) or by the scatters over the edges (``False``). Defaults to ``None``:
+            whichever is cheaper by crossovers measured on a GPU, the dense product for graphs of
+            up to 256 nodes and whenever ``n_nodes ** 2`` is at most 40 times the number of edges
+            in float64 and 1500 times in other dtypes.
 
     Raises:
         ValueError: If ``spins`` are not ``±1`` values of the shape above, an option is invalid,
@@ -325,10 +363,12 @@ def fit_pseudolikelihood(
         nlpl = torch.zeros((), dtype=dtype, device=device)
         for start in range(0, num_samples, chunk):
             s = spins[start:start + chunk].to(device=device, dtype=dtype)
+            # Rebuilt per chunk: each chunk's backward pass frees the graph of the couplings
+            couplings = _couplings(graph, linear, quadratic, dense)
             # p(s_i | rest) = exp(-s_i theta_i) / (exp(-theta_i) + exp(theta_i))
             #              = 1 / (1 + exp(eps_i)), eps_i = 2 s_i theta_i the excitation energy,
             # so -log p = softplus(eps_i)
-            excitations = graph.excitation_energies(s, linear=linear, quadratic=quadratic, dense=dense)
+            excitations = graph.excitation_energies(s, linear=linear, **couplings)
             chunk_nlpl = F.softplus(excitations).sum() / num_samples
             chunk_nlpl.backward()
             nlpl += chunk_nlpl.detach()
@@ -401,12 +441,13 @@ def _excitation_energies(
     """
     device, dtype = linear.device, torch.float64
     linear, quadratic = linear.detach().to(dtype), quadratic.detach().to(dtype)
+    couplings = _couplings(graph, linear, quadratic, dense)
     energies = torch.empty(spins.shape, dtype=dtype, device=device)
     with torch.no_grad():
         for start in range(0, spins.shape[-2], chunk):
             s = spins[..., start:start + chunk, :].to(device=device, dtype=dtype)
             energies[..., start:start + chunk, :] = graph.excitation_energies(
-                s, linear=linear, quadratic=quadratic, dense=dense
+                s, linear=linear, **couplings
             )
     return energies
 
@@ -507,10 +548,12 @@ def fit_inverse_temperature(
         sample_chunk (int, optional): Rows per chunk while building the excitation energies and
             evaluating the derivatives. Defaults to 2048; ``None`` processes the whole sample at
             once.
-        dense (bool, optional): Passed on to
-            :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`: ``True`` for the dense
-            coupling matrix, ``False`` for the scatters over the edges, ``None`` (default) for
-            whichever is cheaper.
+        dense (bool, optional): Whether to evaluate the effective fields by the dense product
+            with the :meth:`~dwave.plugins.torch.graph.GraphIndex.quadratic_matrix` of the biases
+            (``True``) or by the scatters over the edges (``False``). Defaults to ``None``:
+            whichever is cheaper by crossovers measured on a GPU, the dense product for graphs of
+            up to 256 nodes and whenever ``n_nodes ** 2`` is at most 40 times the number of edges
+            in float64 and 1500 times in other dtypes.
 
     Raises:
         ValueError: If the biases do not hold one bias per node and per edge or are not batched
