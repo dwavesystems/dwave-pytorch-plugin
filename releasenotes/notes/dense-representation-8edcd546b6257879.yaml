@@ -39,12 +39,16 @@ features:
     ``num_occurrences``, which replaces the dependency on ``dwave-hybrid``.
   - |
     ``dwave.plugins.torch.graph.GraphIndex`` is the ``torch.nn.Module`` base class of
-    ``GraphRestrictedBoltzmannMachine`` and ``Ising``. It validates the graph and provides the
-    graph attributes ``nodes``, ``edges``, ``node_to_idx``, ``edge_to_idx``, ``n_nodes`` and
-    ``n_edges``, the buffers ``edge_idx_i`` and ``edge_idx_j``, the coupling matrices
-    ``quadratic_matrix`` of per-edge biases, and the Ising ``energy``
-    and ``effective_field`` of spins under explicitly given per-edge biases, for a single model or
-    a batch of models on the graph. ``dwave.plugins.torch.graph`` holds the graph core and
+    ``GraphRestrictedBoltzmannMachine`` and ``Ising``. It validates the graph and provides
+
+    * the attributes ``nodes``, ``edges``, ``node_to_idx``, ``edge_to_idx``, ``n_nodes`` and
+      ``n_edges``;
+    * the non-persistent buffers ``edge_idx_i`` and ``edge_idx_j``, the endpoints of the edges;
+    * the methods ``quadratic_matrix``, the coupling matrix of per-edge biases, and ``energy`` and
+      ``effective_field``, the Ising energies and effective fields of spins under explicitly
+      given per-edge biases, for a single model or a batch of models on the graph.
+
+    ``dwave.plugins.torch.graph`` holds the graph core and
     imports nothing but PyTorch, and ``dwave.plugins.torch.utils`` holds the dimod conversions.
   - |
     Samplers bind to any ``GraphIndex`` and gain ``sample_biases(linear, quadratic)``, which
