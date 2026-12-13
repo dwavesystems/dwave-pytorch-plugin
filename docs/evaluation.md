@@ -1,885 +1,1272 @@
-# Evaluation: kernel scores by interaction order
+# Evaluating generative models of spins from their samples
 
-You have a generative model of $n$-bit binary data (a Boltzmann machine, a
-quantum-processing-unit (QPU) sampler, any black box that emits rows of spins in
-$\{-1,+1\}^n$) and only samples to judge it by: no likelihood. Ad-hoc statistics either miss
-structure (matching the per-bit means says nothing about correlations) or lose sensitivity as
-$n$ grows, and a plug-in discrepancy with unknown bias and no error bar cannot say whether a
-small number means "close" or "unresolved". The subpackage `dwave.plugins.torch.evaluation`,
-with the kernels of `dwave.plugins.torch.kernels`, measures the distance between a model's
-samples and the data with **kernel scores**, proper scoring rules whose expected-score
-divergence is half a squared maximum mean discrepancy (MMD); every number here is the full
-$\mathrm{MMD}^2$, decomposed by **interaction order** (order 1 the per-bit means, order 2 the
-pairwise correlations, order $k$ the $k$-way parities), each estimated without bias and with a
-standard error, and read against the data's own distance from the uniform distribution. One
-`Evaluator` serves three uses of the battery: an **evaluation score** for a full-size sample
-against a held-out split, a **calibrated headline** whose per-order weights follow the structure
-the data demonstrably carry, and a differentiable **training loss** for a batch of (possibly
-soft) generated spins, the same loss that `dwave.plugins.torch.nn` provides as
-`maximum_mean_discrepancy_loss`, `MaximumMeanDiscrepancyLoss` and the `SquaredMMD` statistic
-of the `Ising` layer.
+This page is the formal reference of `dwave.plugins.torch.evaluation`: the input and output
+contract, the definitions, the formal statements with their proofs, the limitations and the
+bibliography. The quick start, with runnable examples and their figures, is the module's README,
+[`dwave/plugins/torch/evaluation/README.md`](../dwave/plugins/torch/evaluation/README.md).
 
-## Quickstart
+A generative model of binary data is often known only through its samples. One example is a
+Boltzmann machine, also called an Ising model: a distribution $p(x) \propto e^{-H(x)}$ whose
+energy function $H$ has one term per variable and one per coupled pair, sampled by Markov chain
+Monte Carlo. Others are a quantum annealer, a device that emits samples of such a model, and any
+black box that emits rows of values in $\lbrace -1, +1 \rbrace$ (*spins*). None reports a
+likelihood. A single distance between a model's sample and the data then says neither what the
+model missed nor whether the gap exceeds sampling noise. `dwave.plugins.torch.evaluation`
+answers with *kernel scores*. A kernel score is an unbiased estimate of the squared maximum mean
+discrepancy (MMD), a distance between two distributions computed from the pairwise similarities
+of their samples. It is taken here between the model's sample and held-out data. The subpackage
+reports one score per *interaction order* $k$: the mean squared error of the model's moments of
+order $k$. These are means at $k = 1$, pairwise moments at $k = 2$, and so on up to the number
+of spins. They are raw moments of the samples, not the couplings of any model. The subpackage
+adds one *headline* score that combines the orders, and gives every score a standard error. Use
+it to compare trained models or samplers against a test split, to read a model against simple
+baselines ([baselines.md](baselines.md)), and, through the same kernels in
+`dwave.plugins.torch.nn`, as a differentiable training loss.
+
+## Input and output contract
+
+### Conventions
+
+- **Spins.** A sample is a 2-D tensor of shape `(rows, dim)`: one row per draw, one column per
+  spin, every entry exactly `-1.0` or `+1.0`. Convert bits with `2 * bits - 1` first. Zeros,
+  soft values and NaN are rejected, never rounded. NumPy arrays and lists are not converted.
+- **Profiles.** A *profile* is the code's word for one kernel, stored as its values at the
+  Hamming distances `0..dim` (the Hamming distance of two rows is the number of spins on which
+  they differ). The *battery* is the fixed set of `dim + 1` kernels, and every result has one
+  entry per profile along its first axis. Index 0 is the *headline* kernel. By default it is
+  the Gaussian kernel $e^{-d / \sqrt n}$ of the Hamming distance $d$, with $n$ = `dim`. While
+  weights `alpha` are held, it is the *alpha row* instead: the `alpha`-weighted sum of the order
+  kernels. Index `k` is the *order-$k$ kernel*, for `k = 1..dim`.
+- **Scores.** Every score estimates a squared MMD: zero in the population when the model matches
+  the data on every order the kernel sees, larger when it does not. The order-$k$ entry lies
+  between 0 and 4 in the population. Estimates are unbiased and therefore sometimes negative.
+- **Blocks.** Samples are cut into *blocks* of `block_size` consecutive rows, in storage order.
+  Block `b` of the reference meets block `b` of every model sample, and the spread of the
+  per-block estimates gives the standard error. Nothing is shuffled: permute a sample whose
+  storage order is structured before handing it over, for example with
+  `sample[torch.randperm(len(sample))]`.
+- **Dtype and device.** An `Evaluator` computes in the dtype of its reference, on its device,
+  and returns tensors there. The kernel tables are most accurate in `float64`; `float32` works
+  with blocks of at most 4,096 rows ([M7](#m7-histograms-exact-counting-and-cost)). Results
+  carry no gradient.
+- **Preconditions the code cannot check.** Rows within a sample are independent draws of one
+  law, the model's sample is independent of the reference, and the storage order carries no
+  structure. [Limitations](#limitations) gives the size of each violation.
+
+### `Evaluator`
+
+```text
+Evaluator(reference, block_size=4096, alpha=None)
+```
+
+| Argument | Accepts | Meaning |
+| --- | --- | --- |
+| `reference` | floating tensor `(rows, dim)` of spins | The sample every model is scored against, typically a test split. It is held as passed: never copied, cast or moved. |
+| `block_size` | integer `>= 2`; default `4096` | Rows per block, $r$. `rows` must be a multiple of it and give at least 8 blocks, so the default needs at least 32,768 rows. |
+| `alpha` | `None` (default) or a 1-D tensor of `dim` weights | Kernel weights to hold from the start, for example the `alpha` of a `Calibration`; see the `alpha` property. |
+
+| Attribute or property | Value |
+| --- | --- |
+| `reference` | The tensor that was passed, the same object. Do not modify it in place: counts computed from it are cached. |
+| `dim` | The number of spins, $n$. |
+| `block_size`, `num_blocks` | $r$ and $B$ = `rows / block_size`. |
+| `alpha` (read, assign) | `None`, or the `(dim,)` weights in force, in the reference's dtype on its device. Assign `None` or a 1-D tensor of `dim` finite, nonnegative weights with at least one positive, of any dtype and on any device. A detached copy is held and nothing is normalized. A rejected assignment leaves the previous weights. The getter returns the held tensor itself; treat it as read-only. |
+| `profiles` | The `(dim + 1, dim + 1)` table in force: row `j` is profile `j`, column `d` its value at Hamming distance `d`. Row 0 is `alpha @ profiles[1:]` while weights are held, else the Gaussian kernel. Without weights this is the evaluator's own table, not a copy. |
+| `profile_names` | `("gaussian" or "alpha", "order 1", ..., "order dim")`. |
+
+| Method | Returns | Meaning |
+| --- | --- | --- |
+| `score(xquery)` | `(scores, se)`, two `(dim + 1,)` tensors | Mean and standard error over blocks of the per-block estimates of one model sample against the reference. The standard error is the sample standard deviation (denominator $B - 1$) over $\sqrt B$. |
+| `blocked(xqueries)` | `BlockedScores` | The per-block estimates of several models at once. `xqueries` maps a name to a sample or to `UNIFORM`. `scores` has shape `(dim + 1, models, blocks)`. |
+| `uniform_score()` | `(scores, se)` as for `score` | The reference against the analytic uniform distribution, over all its blocks. Entry `k` is the data's *Fourier weight* at order $k$, its mean squared order-$k$ moment. Entry 0 is the same baseline for the headline in force at the time of the call. The reference's per-block values are computed once and cached; the weights in force are applied at each call. |
+| `calibrate(train, val, ratio=10.0, eps=1e-3, test_blocks=None)` | `Calibration` | Fits weights for the headline on two calibration samples, **holds them** (replacing any weights held), and returns the record. |
+
+Two rules hold for every sample handed to `score`, `blocked` or `calibrate`:
+
+- **Cast and moved.** A sample may be of any floating or integer dtype and on any device. It is
+  cast to the reference's dtype and moved to its device, which is exact for spins.
+- **Whole blocks.** Its rows must be a multiple of `block_size` and give at least 8 blocks.
+
+Two more hold for the model samples of `score` and `blocked`, not for calibration samples:
+
+- **No more rows than the reference.** A model sample with fewer rows is scored against the
+  reference's leading blocks, with a standard error over that many blocks. One with more rows
+  is refused.
+- **One row count per call.** All samples of one `blocked` call hold the same number of rows.
+  `UNIFORM` meets the same blocks as the samples beside it, and every block of the reference
+  when it stands alone.
+
+`calibrate` takes two more samples of the data, typically the training and validation splits.
+Either may be longer than the reference:
+
+| Argument | Accepts | Meaning |
+| --- | --- | --- |
+| `train`, `val` | spin matrices with `dim` columns | Calibration samples, blocked like the reference. `train` must hold at least as many rows as `val`. |
+| `ratio` | finite number `> 0`; default `10.0` | How many *noise floors* the data's Fourier weight at an order must reach for the order to be *measurable*. The noise floor of an order is the spread of the score of a sample that reproduces the data (field `noise` below). |
+| `eps` | number in `(0, 1)`; default `1e-3` | Total weight shared by the orders that are not measurable. |
+| `test_blocks` | integer `>= 1`; default `None` | Block count of the sample the weights will score against. `None` means the reference's `num_blocks`. |
+
+### Result records
+
+`BlockedScores` and `Calibration` are frozen dataclasses.
+
+| `BlockedScores` field | Value |
+| --- | --- |
+| `model_names` | The keys of the mapping, in insertion order. |
+| `scores` | A tensor of shape `(profiles, models, blocks)`: entry `[j, i, b]` is the estimate of model `model_names[i]` against reference block `b` under profile `j`. Its mean and standard error over `b` are what `score` returns. |
+| `num_blocks`, `block_size` | $B$ and $r$ of this call. |
+
+Every tensor of a `Calibration` is on the reference's device and holds one entry per order
+`1..dim`. All are in the reference's dtype except `measurable`, which is boolean. Index `k - 1`
+is order $k$: one off from the score tensors, whose index 0 is the headline.
+
+| `Calibration` field | Value |
+| --- | --- |
+| `alpha` | The weights the evaluator now holds; they sum to 1. Two levels: `(1 - eps) / m` on each of the `m` *measurable* orders and `eps / (dim - m)` on each other order; flat `1 / dim` when no order or every order is measurable. |
+| `fourier_weight`, `se` | The calibration data's Fourier weight per order and its standard error: mean and standard error, over the pooled blocks of `train` and `val`, of their per-block scores against the uniform distribution. |
+| `noise` | The noise floor per order: the standard deviation over blocks of the first `len(val)` rows of `train` scored against `val`, divided by the square root of `test_blocks`. A sample that reproduces the data's law scores about this far from zero. |
+| `measurable` | Boolean mask of the measurable orders: those that pass both the *resolution test*, `fourier_weight - 3 * se > 0`, and the *ratio test*, `noise > 0` and `fourier_weight >= ratio * noise`. |
+| `ratio`, `test_blocks`, `floor` | The settings used: `ratio` as passed, the block count the noise floor was scaled to, and `eps` as passed. `floor` is this weight floor, not the noise floor. |
+| `effective_floor` | The weight actually shared by the unmeasurable orders: `eps`; `1.0` when no order is measurable; `0.0` when every order is. |
+| `shares` | Each order's share of the headline's baseline on the calibration data, `alpha * fourier_weight / (alpha @ fourier_weight)`; NaN when that baseline is not positive. |
+| `num_blocks` | The number of pooled calibration blocks, those of `train` plus those of `val`. |
+
+### Estimator functions
+
+`Evaluator` wraps three public units of `dwave.plugins.torch.evaluation` that also work alone.
+
+```text
+blocked_scores(x, xqueries, num_blocks, profiles) -> BlockedScores
+validate_spin_matrix(sample, name) -> None
+UNIFORM
+```
+
+- `blocked_scores` scores every model of `xqueries` against the same blocks of the reference
+  `x` under any table `profiles` of shape `(K, dim + 1)`, one kernel per row. It takes the
+  number of blocks, `num_blocks`, where `Evaluator` takes the rows per block. Here nothing is
+  cast: `x`, every sample and `profiles` must share one floating dtype and one device.
+  `kernel_profiles` returns `float64` by default, so ask for `dtype=x.dtype` when the samples
+  are `float32`. Every sample must have exactly the shape of `x`. `num_blocks` must divide the
+  rows and leave at least 2 rows per block; there is no minimum number of blocks. `scores` has
+  shape `(K, models, num_blocks)`.
+- `validate_spin_matrix` returns `None` for a tensor that is a non-empty 2-D floating matrix of
+  entries `-1` or `+1`. For any other tensor it raises `ValueError`, naming the sample as
+  `name`.
+- `UNIFORM` stands for the uniform distribution wherever a model sample is expected. It is the
+  one instance of the marker class `Uniform`, and is scored in closed form, without a sample
+  ([M6](#m6-the-analytic-uniform-model)).
+
+### Kernels
+
+`dwave.plugins.torch.kernels` holds the tables and their differentiable counterparts.
+
+| Function | Returns | Meaning |
+| --- | --- | --- |
+| `kernel_profiles(dim, dtype=torch.float64, device=None)` | `(dim + 1, dim + 1)` tensor | The battery as a table: row 0 the Gaussian kernel $e^{-d / \sqrt n}$, row `k` the order-$k$ kernel, column `d` the value at Hamming distance `d`. `dim >= 1`. `dtype` must be floating (not checked). |
+| `uniform_kernel_mean(profiles)` | 0-d tensor, or `(K,)` for a `(K, dim + 1)` stack | A kernel's mean against the uniform distribution: 0 for every order row, $((1 + e^{-1 / \sqrt n}) / 2)^n$ for the Gaussian row. |
+| `kernel_means(distances, dim, alpha=None)` | `(dim + 1, ...)` tensor | The mean of every profile over the last axis of real-valued distances of shape `(..., E)`, `E >= 1`. Entry 0 is the Gaussian mean, or the `alpha` combination of the order means. Differentiable in `distances`. |
+| `KravchukSums.apply(d, dim)` | `(dim + 1, ...)` tensor | A `torch.autograd.Function`: for `d` of shape `(..., E)`, the sums over the last axis of the order kernels at real distances, row 0 being the constant kernel 1. The name is that of the Kravchuk polynomials, the profiles of the order kernels ([M2](#m2-kernels-of-the-hamming-distance)). Its backward pass uses memory that does not grow with `dim` ([M11](#m11-kravchuksums-the-backward-pass-is-exact)). |
+
+`kernel_means` and `KravchukSums` validate nothing about `distances`: they expect values in
+`[0, dim]` in a floating dtype. `kernel_means` casts `alpha` to the dtype of the distances and
+moves it to their device. The snippets of this page run in order in one session: each may use
+the names that the earlier ones define.
+
+```python
+import torch
+from dwave.plugins.torch.kernels import KravchukSums, kernel_means
+
+dim = 16
+d = torch.tensor([[0.0, 2.0, 5.5], [16.0, 1.0, 1.0]], dtype=torch.float64, requires_grad=True)
+sums = KravchukSums.apply(d, dim)                     # (17, 2): sums over the last axis
+means = kernel_means(d, dim)                          # (17, 2): entry 0 the Gaussian mean
+print(torch.allclose(means[1:], sums[1:] / 3))        # True
+```
+
+### Losses and statistics
+
+The same battery is available as differentiable objectives. Each returns one estimate per
+profile, so a scalar loss is one entry, usually `[0]`, or a combination of entries.
+
+| Callable | Inputs | Returns |
+| --- | --- | --- |
+| `nn.functional.maximum_mean_discrepancy_loss(x, y, alpha=None, block_size=None)` | `x` of shape `(n_x, dim)` and `y` of shape `(n_y, dim)`: floating, finite, entries in `[-1, 1]`, at least 2 rows each | `(dim + 1,)` tensor, differentiable in `x` and `y` |
+| `nn.MaximumMeanDiscrepancyLoss(alpha=None, block_size=None)`, called as `loss(x, y)` | as the function | as the function |
+| `nn.SquaredMMD(alpha=None)`, called as `statistic(spins, reference)` | `spins` of shape `(..., samples, dim)` with at least 2 samples; `reference` of shape `(R, dim)` or `(..., R, dim)` with `R >= 2` | `(..., dim + 1)` tensor |
+| `SquaredMMD.leave_one_out(spins, reference)` | as above with at least 3 samples | `(..., samples, dim + 1)`: the statistic of all samples but one, for every sample |
+
+- **Hard and soft spins.** Entries may be hard spins or *soft* spins anywhere in `[-1, 1]`, such
+  as a `tanh` output. On hard spins every entry is the unbiased estimate, equal to what
+  `blocked_scores` returns for the same rows when the two samples have equal row counts. On soft
+  spins every entry is a smooth extension. Only the Gaussian headline, the order-1 entry (from
+  2 spins on) and the order-2 entry (from 4 spins on) are still squared MMDs there
+  ([M10](#m10-the-loss-at-real-distances)).
+- **`alpha`.** `None` keeps the Gaussian headline. A 1-D tensor of `dim` finite, nonnegative
+  weights with at least one positive makes entry 0 their combination of the order entries.
+  The weights need not match the samples in dtype or device (*Dtype and device* below), so the
+  weights that an evaluator calibrated serve as they are. The two modules hold the weights as a
+  buffer named `alpha`: it moves with `.to()` and is saved in `state_dict()`. Its length is
+  checked at the first call. A module built without weights has no such buffer, so build it
+  with weights of the right length before `load_state_dict`.
+- **`block_size`.** `None` scores all rows as one block; the two row counts may then differ. An
+  integer `>= 2` that divides the common row count cuts both samples into blocks, scores block
+  against block and averages, as `Evaluator.score` does. Work and memory then grow with
+  `rows * block_size` instead of `rows ** 2`.
+- **Dtype and device.** The two samples (`x` and `y`, or `spins` and `reference`) may differ in
+  floating dtype. The computation and the result are in the wider of the two dtypes, so the
+  `float32` spins of a sampler meet `float64` data as they are. At each call `alpha` is cast to
+  that dtype and moved to the samples' device. The two samples must be on one device.
+- **Rounding.** `nn.functional.straight_through_spins(x)` turns finite soft spins of any shape
+  into hard spins of the same shape and dtype: `+1` where `x >= 0`, `-1` elsewhere. Its backward
+  pass treats the rounding as the identity. It validates nothing: a non-finite entry comes out
+  as NaN, which the losses then reject.
+
+`SquaredMMD` is a statistic for `nn.functional.expectation(graph, spins, statistic, *inputs,
+linear=None, quadratic=None)` and for the layer `nn.Ising(nodes, edges, statistic=None)`, called
+as `layer(linear, quadratic, spins, *inputs)`. Both return `statistic(spins, *inputs)` and attach
+a gradient of its expectation with respect to the biases of the Ising model that produced
+`spins` ([M12](#m12-the-leave-one-out-gradient)). The biases are one `linear` term per spin and
+one `quadratic` term per edge of a graph. `graph` is either a model that holds its own biases,
+such as a `GraphRestrictedBoltzmannMachine`, or a bare graph or `Ising` layer together with
+`linear=` and `quadratic=`. With `SquaredMMD` the one further input is the reference sample,
+`spins` needs at least 3 samples per model, and the output has `dim + 1` entries per model.
+`nn.functional.leave_one_out(statistic, spins, *inputs)` returns the leave-one-out values on
+their own: it calls the statistic's `leave_one_out` method when there is one and re-evaluates
+the statistic per sample otherwise.
+
+### Plots
+
+`dwave.plugins.torch.evaluation.visualize` needs matplotlib and is imported explicitly. Both
+functions return a `matplotlib.figure.Figure` built without pyplot; save one with
+`figure.savefig(path, dpi=150)`. Tensors on any device and NumPy arrays are accepted.
+
+| Function | Draws |
+| --- | --- |
+| `plot_fourier_weights(evaluator, results, title=None, max_order=None, linthresh=None)` | Orders on the horizontal axis and the order-$k$ entries on the vertical one: `evaluator.uniform_score()` in dark grey, labelled "data vs uniform", then one line per model of `results`, a mapping from a label to that model's `(scores, se)` pair. At most 4 models, drawn in listing order in blue, vermillion, green and pink with distinct line styles. Bars span $\pm 2$ standard errors. `max_order` truncates the orders, and `title` replaces the default title. The headline, entry 0, is not drawn. |
+| `plot_kernel_spectra(dims=(48,), max_order=32, title=None, linthresh=1e-16)` | One panel per dimension: the price that the Gaussian kernel and the order kernels put on a mismatch at each order ([Which orders a kernel sees](#which-orders-a-kernel-sees)). It needs no data. |
+
+Both vertical axes are *symmetric-log*: logarithmic above the threshold `linthresh`, linear in
+the shaded band around zero. `plot_fourier_weights` defaults the threshold to the smallest
+$\pm 2$ standard-error half-width on display. An estimate below the band is drawn on its lower
+edge, and the footnote counts such estimates. The function reads only `dim`, `uniform_score()`,
+`reference` and `num_blocks` from the evaluator.
+
+### Errors and warnings
+
+Every violated argument raises `ValueError` unless the table says otherwise. Messages name the
+offending sample by its key in the mapping, and `score` names its sample `xquery`.
+
+| Condition | Raised by |
+| --- | --- |
+| A sample is not a non-empty 2-D matrix, or holds an entry other than $\pm 1$ | `Evaluator`, `score`, `blocked`, `calibrate`, `blocked_scores`, `validate_spin_matrix` |
+| A reference, or any sample of `blocked_scores`, is not of a floating dtype | `Evaluator`, `blocked_scores`, `validate_spin_matrix` |
+| `block_size < 2` | `Evaluator` |
+| Rows are not a whole number of blocks, or give fewer than 8 blocks | `Evaluator`, `score`, `blocked`, `calibrate` |
+| The dtype cannot count `dim` or `block_size ** 2` exactly (`float32` with a block above 4,096 rows) | `Evaluator`, `blocked_scores` |
+| `alpha` is not a 1-D tensor of `dim` finite, nonnegative weights with one positive | `Evaluator`, the `alpha` setter, `kernel_means`, the losses, `SquaredMMD` |
+| A sample has another number of columns than the reference | `score`, `blocked`, `calibrate` |
+| A sample has more rows than the reference, or another row count than the samples before it; the mapping is empty | `score`, `blocked` |
+| `ratio` not finite and positive; `eps` outside `(0, 1)`; `test_blocks < 1`; `train` shorter than `val` | `calibrate` |
+| `profiles` is not `(K >= 1, dim + 1)`; a sample's shape differs from that of `x`; the mapping is empty; `num_blocks < 1`, not a divisor of the rows, or leaving 1 row per block | `blocked_scores` |
+| `dim < 1` | `kernel_profiles` |
+| `profiles` is not 1-D or 2-D with at least 2 columns | `uniform_kernel_mean` |
+| A sample is not floating, not finite or outside `[-1, 1]` | the losses, `SquaredMMD` |
+| `x` or `y` is not 2-D, holds under 2 rows, or the widths differ; `block_size` is under 2, does not divide the rows, or the row counts differ under it | `maximum_mean_discrepancy_loss`, `MaximumMeanDiscrepancyLoss` |
+| Fewer than 2 samples (3 for `leave_one_out`, hence for `expectation`), fewer than 2 reference items, or different spin counts | `SquaredMMD` |
+| More than 4 models; a result that is not two `(dim + 1,)` arrays; `max_order < 1`; `linthresh` not positive; `dims` not integers `>= 1` | the plots |
+| No order is measurable: `RuntimeWarning`, and flat weights are held | `calibrate` |
+| `x`, a sample or `profiles` differs from the others in floating dtype or in device: `RuntimeError`, raised inside torch | `blocked_scores` |
+| The two samples are on different devices: `RuntimeError`, raised inside torch | the losses, `SquaredMMD` |
+| A NumPy array or a list where a sample is expected: `AttributeError` (`TypeError` from `straight_through_spins`) | every function except the plots |
+| `statistic` is not callable, or biases are missing for a graph that holds none: `TypeError` | `expectation` |
+
+When `calibrate` raises, the weights held are unchanged.
+
+## What a kernel score measures
+
+A distribution of $n$ spins is fully described by its *moments*: the expectations of products of
+spins, $\mathbb E[x_i]$ at order 1, $\mathbb E[x_i x_j]$ at order 2, and so on, with
+$\binom{n}{k}$ moments at order $k$. The order-$k$ score is the average, over those moments, of
+the squared difference between the model's moment and the data's. It answers one question per
+order: does the model reproduce the data's statistics at this interaction order, and if not, by
+how much?
+
+A score has no meaning on its own scale. It is read against two yardsticks:
+
+1. **The data's own weight**, `uniform_score()[k]`: the mean squared order-$k$ moment of the
+   data, called its *Fourier weight* at order $k$. A model with no structure at order $k$ scores
+   exactly this much in expectation, so it is the scale of "captured nothing".
+2. **The noise floor**: the spread, around zero, of the score of a sample that reproduces the
+   data's law. Scoring a second held-out split of the data as if it were a model shows it
+   directly, and `Calibration.noise` estimates it per order. The standard error of a model that
+   misfits is a different number, usually a larger one. A model whose score lies within the
+   floor has captured all the structure this sample size can resolve.
+
+The figures of this page come from `examples/evaluation.py`, run as
+`python examples/evaluation.py --outdir docs/media`. The script runs the README's example first
+and then the example of this page. Its data are samples of a *teacher*: a
+Boltzmann machine on a random 4-regular graph of 48 nodes with random biases. Every row comes
+from its own Markov chain, run for 1,000 sweeps (updates of every spin). An evaluator holds a
+test split of 8,192 rows in 16 blocks of 512 and scores four candidates of 8,192 rows each:
+
+- independent spins at the data's means, labelled *independent Bernoulli*, and the dichotomized
+  Gaussian, a baseline matched to the data's means and pairwise moments (both are described in
+  [baselines.md](baselines.md));
+- a *student*, a Boltzmann machine on the teacher's graph after only 25 steps of persistent
+  contrastive divergence, a sampling-based training method; it is under-trained on purpose;
+- a fresh sample of the teacher itself, which shows the noise floor.
+
+![Line chart with a symmetric-log vertical axis: Fourier weight at interaction orders 1 to 48 for the data against the uniform distribution and for four candidates against the data. The data's line is highest at orders 1 and 2 and falls steeply into a shaded band around zero near the middle orders. The independent-Bernoulli line starts far below it at order 1 and lies on or just below it from order 3 on. The student's line runs below the data's line at low orders and joins it in the teens. The dichotomized-Gaussian line stays far below both until it reaches the band. The teacher's line alternates in sign up to order 7, then lies below zero until about order 15 and above zero from about order 17 to order 47. From about order 30 on, all five lines climb together out of the band, by up to three decades at order 48, with single points dropping to the bottom of the chart and with error bars that reach from the bottom of the chart to above the points.](media/fourier_weights.png)
+
+*Figure 1. Fourier weight by interaction order for the example's 48 spins (`fourier_weights.png`).
+Dark grey: the data's own weight, `uniform_score()`. The other four lines are the candidates' `score()`,
+mean squared errors against the data drawn on the same axis. The figure's text calls a moment a
+Walsh coefficient ([M1](#m1-parities-and-walsh-coefficients)). Bars span $\pm 2$ standard errors
+over the 16 blocks. The axis is logarithmic above the shaded band and linear inside it, and
+estimates below the band are drawn on its lower edge. The data's weight falls steeply with the order
+and, as the example prints, clears three standard errors at 22 of the 48 orders. Beyond the middle
+orders nothing is resolved: the bars reach down through the band. The common climb toward order 48
+is that noise growing, because the average runs over ever fewer moments there; it is not weight
+returning at the top orders. Entries at different orders are computed from the same pairs of rows
+and are positively correlated. A long run of one sign, such as the teacher's above order 17, is
+therefore far less evidence than thirty independent estimates of that sign would be.*
+
+The figure shows what the two yardsticks are for. From order 3 on, the independent model's line is
+hard to tell from the data's line on this axis: it captured 13% at order 3 and almost nothing beyond
+([next section](#reading-a-result)). The teacher's own sample has no misfit by construction: its
+line is noise at every order, and its bars show the size of the noise floor. The student lies in
+between at low orders and merges with the data's line at higher ones. `plot_fourier_weights` draws
+such a figure from an evaluator and its results, and `plot_kernel_spectra`, which needs no data,
+draws figures like Figure 3 below ([Plots](#plots)).
+
+A kernel score certifies a mismatch, never an equality, and it measures fit to the data's law,
+not novelty. [Limitations](#limitations) lists what a score cannot show.
+
+Where this page speaks of *the toy*, it means a second, smaller example: the law of the
+following snippet, with its three splits and its reference. The simulations of
+[M5](#m5-the-blocked-estimator) and the draws of [M9](#m9-the-calibration-rule) use it.
 
 ```python
 import torch
 from dwave.plugins.torch.evaluation import Evaluator
 
-# x_train, x_val, x_test: floating spin matrices in {-1, +1} of shape (rows, dim), one dim, one
-# dtype, one device; the computation runs in them as given. Every split must be a whole number
-# of at least eight blocks of `block_size` rows (the evaluator raises rather than trims).
-evaluator = Evaluator(x_train, x_val, x_test, block_size=1024)
+dim = 16
+pattern = torch.where(torch.rand(dim) < 0.5, -1.0, 1.0)
 
-# Evaluation: exactly unbiased blocked MMD^2 estimates with standard errors, one entry per
-# profile: [0] the headline kernel, [k] the order-k kernel for k = 1..dim
-scores, se = evaluator.score(x_gen, "test")        # x_gen: the test split's shape, IID rows
-data, data_se = evaluator.uniform_score("test")    # the data's own distance from uniform
-captured = 1 - scores / data                        # per order: 1 = all of it, 0 = none of it
-print(f"order 2: misfit {scores[2]:.3e} +- {se[2]:.1e} of the data's {data[2]:.3e}")
 
-# Calibrated headline: two-level kernel weights fitted on the calibration splits (train + val),
-# never on the rows being scored; profile 0 becomes the alpha row, and the record carries the
-# weights, the measurable orders, and the per-order quantities that set them
-calibration = evaluator.calibrate()                 # a Calibration; the weights are now held
-scores, se = evaluator.score(x_gen, "test")
-data, _ = evaluator.uniform_score("test")
-print(f"normalized headline {scores[0] / data[0]:.3f}")   # 0 perfect, 1 captured nothing
+def draw(rows, flip=0.2, plus=0.7):
+    """Rows of the toy law: +pattern or -pattern, then each spin flipped at rate `flip`."""
+    sign = torch.where(torch.rand(rows, 1) < plus, 1.0, -1.0)
+    noise = torch.where(torch.rand(rows, dim) < flip, -1.0, 1.0)
+    return (sign * noise * pattern).double()       # (rows, dim) float64, every entry -1.0 or +1.0
 
-# Training: a differentiable per-profile loss for a batch of hard or soft generated spins;
-# x_batch is a generator's output carrying autograd history (or a leaf with requires_grad)
-loss = evaluator.compute_loss(x_batch, block_size=128)   # against a random training batch
-loss[0].backward()                                  # [0] the headline; loss[k] an order alone
+
+train, val, test = draw(8192), draw(2048), draw(4096)  # three independent splits of the data
+evaluator = Evaluator(test, block_size=256)            # the reference: 16 blocks of 256 rows
 ```
 
-`python examples/evaluation.py --outdir docs/media` renders the figures of this document from
-samples of a Boltzmann machine, prints one calibration and one training-loss call, and
-regenerates `docs/media/` in place. The machinery is four modules in one chain:
-
-```mermaid
-flowchart LR
-    K["dwave.plugins.torch.kernels<br/>kernel_profiles(n): the (n+1, n+1) profile table<br/>KravchukSums, kernel_means: the same rows at real distances, with a memory-light gradient"]
-    E["evaluation.estimator<br/>blocked_scores: per-block unbiased MMD^2 of every profile row,<br/>read off one Hamming-distance histogram per block pair"]
-    V["evaluation.evaluator<br/>Evaluator(train, val, test, block_size)"]
-    P["evaluation.visualize<br/>plot_fourier_weights, plot_kernel_spectra"]
-    K --> E --> V --> P
-    V -- "score, uniform_score, blocked" --> S["evaluation: (n+1,) estimates and standard errors"]
-    V -- "calibrate" --> C["Calibration: the alpha row's weights over orders 1..n"]
-    V -- "compute_loss" --> L["training: (n+1,) differentiable loss"]
-```
-
-**Inputs.** `Evaluator(train, val, test, block_size=4096, alpha=None)`.
-
-- `train`, `val`, `test`: floating-point spin matrices with every entry $-1$ or $+1$ (any other
-  value, or an integer or boolean dtype, raises `ValueError`), shape $(\text{rows}, n)$ with one
-  common $n$; row counts may differ. Models are fit on `train`, which is also the default
-  reference of the training loss; `train` and `val` are the *calibration* splits, the only data
-  `calibrate` reads; `test` is the default reference of the evaluation score, though any split
-  can be scored against.
-- Every split is cut once into blocks of `block_size` rows, consumed in storage order, and its
-  row count must be a whole number of blocks giving at least eight of them (32,768 rows at the
-  default; pass a smaller `block_size` for smaller splits).
-- The rows of each split, and of every generated sample, must be independent and identically
-  distributed (IID) draws, and the samples independent of each other. A sample whose *storage
-  order* is structured (sorted by label, grouped by writer, the reads of one hardware
-  submission) is permuted once by you, and that order kept: consumed as stored, its blocks are
-  different generators and every score inflates ([The estimator](#the-estimator)).
-- **Your dtype and device are the computation's.** Nothing is cast or moved: every Gram,
-  histogram, score, and loss is computed in the splits' dtype on their device, the kernel table
-  is allocated to match the training split, and a split, sample, batch, or `alpha` that differs
-  fails inside torch with its usual error. Float64 reproduces each exact kernel profile to about
-  $2 \times 10^{-14}$ per entry and counts pairs exactly at any block size; float32 to about
-  $5 \times 10^{-7}$ up to $n = 200$ (about $2 \times 10^{-5}$ at $n = 4800$), with exact counts while `block_size` $\le 4096$ (the constructor raises
-  above that, as does `blocked_scores` itself). Integer spins are refused rather than cast: an
-  int8 Gram wraps silently on the
-  CPU, and integer matmul is not implemented on CUDA. A split's reference half — its blocks'
-  histograms and its distance from the uniform distribution — is computed on first use and
-  cached.
-- `alpha`: kernel weights over orders $1..n$ to hold from the start — a 1-D tensor of $n$
-  finite, nonnegative entries with at least one positive, in the splits' dtype and device, held
-  as a copy *as given* (nothing is normalized). `None`, the default, keeps the Gaussian
-  headline; `calibrate` fits and assigns the weights later.
-
-**Outputs.** Every result is indexed by *profile*, the same convention for a loss and a score:
-`[0]` the **headline kernel** — the alpha row while kernel weights are held, else `gaussian` —
-and `[k]` the order-$k$ kernel, $k = 1..n$. `evaluator.profiles` is the $(n+1) \times (n+1)$
-table in force, in the splits' dtype (row $j$ the profile behind entry $j$,
-[The kernel battery](#the-kernel-battery)), and `evaluator.profile_names` its row names
-(`"alpha"` or `"gaussian"`, then `"order 1"`, `"order 2"`, …).
-
-- `score(xquery, split)` → `(scores, se)`, tensors of $n + 1$ entries in the split's dtype on
-  its device: the exactly unbiased estimate of $\mathrm{MMD}^2$ between the sample and the
-  split under each kernel, and its standard error over the split's blocks — the standard
-  deviation of the $B$ per-block estimates divided by $\sqrt{B}$. Smaller is better;
-  the population value is zero exactly when the sample's law matches the data on every order
-  the kernel sees. At entry $k$ the unit is the mean squared error per order-$k$ parity
-  coefficient, bounded by $4$. Estimates are unbiased, hence sometimes negative; nothing is
-  clipped.
-- `uniform_score(split)` → the same pair for the split against the analytic uniform
-  distribution: at entry $k$ the data's **Fourier weight** at order $k$, the most a model can
-  miss there ([Reading a score](#reading-a-score)).
-- `calibrate(ratio=10.0, eps=1e-3, test_blocks=None)` → a `Calibration` record, and the fitted
-  weights are now held as `alpha`: `alpha` (the weights, summing to 1), `fourier_weight` and `se`
-  (the calibration data's per-order Fourier weight and its standard error, pooled over the
-  `train` and `val` blocks), `resolved` (the measurable orders, the gate that sets the weights),
-  `noise` (the per-order floor), `ratio` and `test_blocks` as used, `floor`, `effective_floor`,
-  and `shares` (each order's share of the headline's baseline), plus `num_blocks`
-  ([The alpha row and its calibration](#the-alpha-row-and-its-calibration)). A bad dial — a
-  non-positive or non-finite `ratio`, `eps` outside $(0, 1)$, `test_blocks` below 1 — raises
-  `ValueError` and leaves the weights untouched, as does a `train` split shorter than `val`.
-- `compute_loss(xquery, block_size=None, x=None, split="train")` → one tensor of $n + 1$ entries
-  in the batch's dtype, each an unbiased estimate of the same $\mathrm{MMD}^2$ for the batch
-  against a batch of the split, differentiable in `xquery`
-  ([The training loss](#the-training-loss-and-the-kravchuksums-derivation)).
-- `blocked(xqueries, split)` → a `BlockedScores` record for several models at once. `xqueries`
-  is a mapping from a model name to a spin matrix of the split's shape; block $b$ of every query
-  is its rows $[br, (b+1)r)$, scored against block $b$ of the split. The record holds `scores`
-  of shape (profiles, models, blocks) — the raw per-block estimates, so any two models can be
-  compared block by block — with `model_names` (in the mapping's order), `num_blocks`, and
-  `block_size`. A query value may be the marker `UNIFORM` (from `dwave.plugins.torch.evaluation`)
-  for the analytic uniform model.
-- `alpha` is a read/write property: assign a weight vector to hold it (profile 0 becomes the
-  alpha row and `profile_names[0]` reads `"alpha"`), assign `None` to return to the Gaussian
-  headline; `calibrate` assigns it for you.
-
-The evaluator reports estimates and uncertainties, never a verdict: read `scores / se` as a
-signal-to-noise ratio and supply your own criterion.
-
-## The kernel battery
-
-Every score is $\mathrm{MMD}^2_\kappa(P, Q)$ for a **Hamming-isotropic** kernel
-$\kappa(x, y) = f(d_H(x, y))$, a function of the Hamming distance $d_H$ alone — the number of
-coordinates where two spin vectors differ. Such a kernel diagonalizes in the Walsh (parity)
-basis with eigenvalues that depend only on interaction order, so each member's loss geometry is
-known in closed form. The Walsh coefficient $W_P[S] = \mathbb{E}_P\,\chi_S(X)$ is the mean under
-the data law $P$ of the parity $\chi_S(x) = \prod_{i \in S} x_i$ over a set $S$ of spins; $|S|$
-is its *order*, and the $\binom{n}{k}$ parities of order $k$ form the order-$k$ *band*.
-
-| profile | kernel | $f(d_H)$ | orders seen | propriety |
-|---|---|---|---|---|
-| `[0]`, no weights held | `gaussian` | $e^{-d_H/\sqrt{n}}$ | all, geometric decay | strictly proper — the validated workhorse |
-| `[0]`, weights held | alpha row | $\sum_k \alpha_k K_k(d_H)/\binom{n}{k}$, $\alpha \ge 0$ | every order with $\alpha_k > 0$ | proper; strictly proper iff every $\alpha_k > 0$ |
-| `[k]`, $k = 1..n$ | order $k$ | $K_k(d_H)/\binom{n}{k}$ | exactly $k$ | proper, blind off its band |
-
-$K_k(d) = \sum_j (-1)^j \binom{d}{j} \binom{n-d}{k-j}$ is the degree-$k$ Kravchuk polynomial
-(after Mykhailo Kravchuk; "Krawtchouk" in the older literature): the sum of the parity
-agreements $\chi_S(x)\chi_S(y)$ over the order-$k$ band at distance $d$. The order-$k$ kernel is
-therefore the *average* parity agreement over its band — unit diagonal, values in $[-1, 1]$ —
-and its $\mathrm{MMD}^2$ is the mean squared error per order-$k$ Walsh coefficient: the order-$k$
-**Fourier weight** of the mismatch. On spins $d_H = \lVert x - y \rVert_2^2 / 4$, so the
-`gaussian` row is the Gaussian radial-basis-function kernel in Euclidean metric at bandwidth
-$\sigma = \sqrt{n}$, hard-coded because the Hamming distance of independent coordinates
-concentrates in an $O(\sqrt{n})$ band and a kernel that does not track that band degenerates as
-$n$ grows ([Methods](#methods)). `kernel_profiles(n)` is the fixed table; an evaluator swaps its
-alpha row in at row 0 while it holds weights.
-
-**"Proper, not strict" is a feature.** An order-$k$ entry is a valid yardstick that is
-deliberately blind off its band, so agreement at order 1 plus a large order-2 misfit localizes a
-mismatch to pairwise structure. `gaussian` is strictly proper: its population score is zero only
-at an exact match. The spectra make each fixed member's reach explicit:
-
-![kernel Walsh spectra at n=48 and n=4800: the order ladder as the unit line in both panels, and the Gaussian kernel's geometric decay, which reaches the axis floor near order 14 at n=48 and near order 8 at n=4800](media/kernel_spectra.png)
-
-*`plot_kernel_spectra`: each fixed member's Walsh eigenvalue at order $j$, normalized over
-orders $\ge 1$: the weight one unit of order-$j$ mismatch energy $E_j = \sum_{|S|=j}(W_P[S] - W_Q[S])^2$
-receives, since $\mathrm{MMD}^2 = \sum_j \lambda_j E_j$. The ladder is the unit line (each order
-kernel is a single band); the Gaussian kernel decays geometrically with ratio $\tanh(1/(2\sqrt{n}))$,
-faster at larger $n$, and clamps onto zero on the symmetric-log axis once its normalized
-eigenvalue drops below $10^{-16}$: near order 14 at $n = 48$, near order 8 at $n = 4800$, the
-working-graph scale of a QPU. The orders past the knee are the ones the Gaussian kernel cannot
-see in practice.*
-
-**The alpha row.** Kernel weights `alpha` — a vector over orders $1..n$ of finite nonnegative
-values with a positive sum — turn profile 0 into the combination
-$\kappa_\alpha = \sum_k \alpha_k K_k / \binom{n}{k}$, whose Walsh eigenvalue at order $k$ is
-$\alpha_k / \binom{n}{k}$: proper for every admissible $\alpha$, strictly proper exactly when
-every weight is positive, and a zero weight switches its order off. The weights are held as
-given, so the row's value at distance 0 is $\sum_k \alpha_k$; only the weights `calibrate` fits
-sum to 1, which gives the calibrated row the unit diagonal of every fixed kernel. By linearity
-every alpha-row per-block score, and hence every loss, is the same combination of the order
-rows' per-block values; the alpha row's standard error is the spread of those combined block
-scores, not a combination of the order rows' standard errors.
-
-## Reading a score
-
-The uniform distribution $U$ on $\{-1,+1\}^n$ is the interaction-free reference: every Walsh
-coefficient of order $\ge 1$ is zero. The data's distance from it, $\mathrm{MMD}^2_\kappa(P, U)$,
-is therefore the structure the data carry on the orders the kernel sees — at entry $k$ exactly
-the mean squared order-$k$ coefficient, the data's Fourier weight per coefficient. No sample of
-$U$ is needed: for a Hamming-isotropic kernel the mean $\mathbb{E}_{Y \sim U}\,\kappa(x, Y)$ is
-the same constant $\lambda_0$ for every $x$ (`uniform_kernel_mean`), so the estimate is the
-within-block data U-statistic minus that constant, with no cross-term noise. A model whose score
-at order $k$ equals the data's weight there has captured nothing at that order; one at noise
-level has captured all of it this sample size resolves. Which orders that is, the report says
-itself: an order where the data's own weight sits within a few standard errors of zero carries
-no measurable structure at this sample size (the calibration's gate asks for three).
-
-`plot_fourier_weights(evaluator, {"fit": evaluator.score(x_fit, split), ...}, split)` draws
-the order-resolved view for up to four fits. The figures come from `examples/evaluation.py`:
-the data are samples of a graph-restricted Boltzmann machine on a random 4-regular graph of 48
-nodes with random biases (the *teacher*; linear biases of standard deviation 0.3, couplings of
-standard deviation 1), drawn by a `BlockSampler` with one chain per row swept 1000 times from a
-random state, and cut into splits of 16,384, 4,096 and 8,192 rows blocked at 512 rows (32, 8
-and 16 blocks). Four candidates are scored against the test split: `IndependentBernoulli` and
-`DichotomizedGaussian` of [`dwave.plugins.torch.models`](baselines.md), fit on the training
-split and sampled once each; a *student*, a Boltzmann machine on the teacher's graph after 25
-steps of persistent contrastive divergence on the training split (the training loop of
-`examples/boltzmann_machine.py`); and a fresh, independent sample of the teacher itself. None
-can replay rows of the data, so the novelty gate of [The estimator](#the-estimator) is not
-needed here. The example is seeded, so a rerun reproduces the figures.
-
-![Fourier weight by interaction order on samples of a Boltzmann machine on 48 nodes, all 48 orders: the data's weight (green) falls from about 0.1 at orders 1 and 2 over five decades to the noise level around order 24, where estimates scatter around zero and clamp onto the floor of the symmetric-log axis; from about order 36 the estimates and their error bars grow again toward order 48; the independent-Bernoulli fit coincides with the data's weight from order 2 on, the student's misfit runs a factor of a few below the data's weight, the dichotomized Gaussian's misfit runs two decades below it at the low orders and reaches the floor by order 16, and the teacher's misfit sits at the floor everywhere](media/fourier_weights.png)
-
-*Every order. Green: the data against the analytic uniform distribution, its Fourier weight
-per order, falling over some five decades from orders 1 and 2 to the noise level of this sample
-size, which it clears by three standard errors at 22 of the 48 orders. Beyond, the estimates
-scatter around zero (negative ones clamped onto the floor of the symmetric-log axis; the
-footnote counts them), and toward order 48, where each band holds few coefficients, the
-standard errors grow by decades and the drawn values grow with them: read that end against its
-bars, not as spectroscopy. The fits' misfits coincide with the data's weight wherever a model
-captures none of an order's structure: the independent-Bernoulli fit (orange) from order 2 on,
-since it represents no interaction at all.*
-
-![Fourier weight by interaction order on samples of a Boltzmann machine on 48 nodes, orders 1 to 12: at order 1 every fit sits one to two decades below the data's weight; from order 2 the independent-Bernoulli fit's misfit coincides with the data's weight, the student's misfit runs a factor of two to four below it, the dichotomized Gaussian's misfit runs two decades below it and keeps falling, and the teacher's misfit scatters around zero inside the linear band](media/fourier_weights_low.png)
-
-*The first 12 orders. At order 1 every fit captures the means (the independent-Bernoulli fit
-0.99 of the data's weight). From order 2 on they separate: the independent-Bernoulli fit
-(orange) captures 0.17 of the data's order-2 weight and almost nothing at order 4 (what looks
-like partial capture is the part of the higher-order weight the means alone imply); the student
-(vermillion, dash-dot) captures 0.82 at order 2, 0.61 at order 4 and 0.44 at order 6, the low
-orders first, as a Boltzmann machine learns them; the dichotomized Gaussian (blue, dashed),
-matched to the means and pairwise tables, captures 0.997 at order 2 and 0.96 to 0.98 at orders
-3 to 6: for this teacher, nearly all of the structure a sample of this size resolves is pairwise
-or implied by the pairwise tables under the Gaussian family; and the teacher's own sample (pink,
-dotted) reads at the floor at every order, the mark a perfect model leaves.*
-
-## The alpha row and its calibration
-
-The Gaussian headline weighs the orders by a fixed profile — as convex weights over the order
-rows it is $\alpha_k \propto \binom{n}{k}\,\tanh(1/(2\sqrt{n}))^k$, a binomial bump near
-$k \approx \sqrt{n}/2$ — whatever the data look like. `calibrate` replaces that profile with a
-two-level one that follows what a sample of the test split's size can *measure*: the orders at
-which a model that misses the data's structure can be told from one that reproduces it share
-almost all of the weight equally, and every other order shares a small floor. The headline then
-penalizes a model for missing structure the data demonstrably carry and forgives structure it
-imposes where the data carry little. The rule, for orders $k = 1..n$:
-
-$$
-\alpha_k =
-\begin{cases}
-(1 - \varepsilon) / m & k \in M, \\
-\varepsilon / (n - m) & k \notin M,
-\end{cases}
-\qquad
-M = \big\{ k : \hat f_k - 3\,\widehat{\mathrm{se}}_k > 0 \ \text{ and }\ \hat f_k \ge \rho\,\hat\sigma_k > 0 \big\},
-\qquad
-m = |M|,
-$$
-
-where $\hat f_k$ and $\widehat{\mathrm{se}}_k$ are the per-order scores of `train` and `val`
-against the analytic uniform distribution, pooled block by block (both splits share the block
-size) — their mean and standard error over the pooled blocks; $\hat\sigma_k$ is the per-order
-**floor**, the standard error over the test split's $B$ blocks of real data scored against real
-data; $\rho$ is `ratio` (default 10) and $\varepsilon$ is `eps` (default $10^{-3}$). Three
-ingredients:
-
-1. **The data's weight, per coefficient.** $\hat f_k$ is `uniform_score` on the calibration
-   data — bounded by 1, in the same units at every order, and free of the band size
-   $\binom{n}{k}$, so it cannot pull the mass into the central orders the way a rule stated on
-   the eigenvalues would. It is what a model that misses order $k$ entirely scores there.
-2. **The floor.** The first `val`-sized rows of `train` are scored against the `val` blocks
-   with `blocked`; each order's block standard deviation, divided by $\sqrt{B}$ for the $B$
-   blocks of the split the weights will score against (`test_blocks`, by default the test
-   split's count), is what a sample that *reproduces* the data's law scores at order $k$ — the
-   spread of a degenerate U-statistic, far below the data's weight at the orders that carry
-   structure and comparable to it at the orders that do not.
-3. **The gate.** Order $k$ is **measurable** when it is *resolved* — $\hat f_k$ is a lower
-   confidence bound above zero at three standard errors, so the structure is demonstrably
-   there — and $\hat f_k \ge \rho\,\hat\sigma_k$, so a test-sized sample that misses it reads
-   $\rho$ floors above one that reproduces it. Both conditions are needed. The floor is tiny at
-   the middle orders, where the two-sample statistic is nearly degenerate, and an unresolved
-   $\hat f_k$ there — estimation noise of the size of its own standard error — still exceeds
-   $\rho$ floors by chance; without the resolution gate those orders would be weighted as if
-   they carried structure. Conversely a resolved order whose weight is within a few floors of
-   zero carries structure the test split cannot see.
-
-The measurable orders share $1 - \varepsilon$ equally and every other order shares
-$\varepsilon$, so every weight is strictly positive and the alpha row is characteristic. With no
-measurable order the weights are flat and `calibrate` warns (`RuntimeWarning`) that the
-calibration data carry no resolved structure a test-sized sample can see above its own floor:
-flat by default, not by choice. With every order measurable the weights are flat as well, with
-nothing left to floor. The record's `effective_floor` is the flat mass in force — $\varepsilon$,
-or 1 and 0 in those two cases.
-
-The weights depend on the calibration splits alone — never on the rows to be scored, never on a
-candidate; the test split enters only through its block count — so every model then meets one
-kernel on the same blocks. Choosing a battery from the scored rows biases paired comparisons by
-more than half a standard error at eight blocks, an effect `TestBatteryIndependence` measures by
-Monte Carlo, which is why the evaluator holds three splits and the calibration may read only
-two. `calibrate` returns a `Calibration` — `alpha`, `fourier_weight`, `se`, `resolved` (the
-measurable orders), `noise` (the floor), `ratio`, `test_blocks`, `floor` ($\varepsilon$),
-`effective_floor`, `shares`, `num_blocks` — and holds the weights; every tensor is in the
-splits' dtype on their device.
-
-**What the headline says.** With the weights in force, `score(...)[0]` is
-$\sum_k \alpha_k\, e_k$, the per-order mean squared errors $e_k$ averaged over the measurable
-orders, up to the floor. Read it against `uniform_score(split)[0]`, the alpha row's baseline
-$u_\alpha = \sum_k \alpha_k f_k$: a model that captures nothing reads $u_\alpha$, a perfect one
-$0$, and their ratio is the **normalized headline** — a diagnostic to report *beside* the raw
-score, never in its place, since it is a ratio of two estimates (not itself unbiased), exceeds 1
-when a model adds structure the data lack, counts imposed coefficients and sign errors exactly
-like omitted ones, and degenerates as the data approach uniform. `Calibration.shares`,
-$s_k = \alpha_k \hat f_k / \sum_j \alpha_j \hat f_j$, says where that baseline lives order by
-order — they are what the headline measures, so report them with the calibration.
-
-**The forgiving bound.** At an unmeasurable order the data's own weight is at or near the
-floor, so a per-order score there is at most about the structure the model imposes, itself at
-most 1: the unmeasurable orders together cost any model at most about $\varepsilon$ in raw
-headline units, and never more than $4\varepsilon$, since every per-order score lies in
-$[-4, 4]$ block by block. Both bounds are raw; relative to the baseline they are
-$\varepsilon / u_\alpha$ and grow without limit as the data approach uniform.
-
-**What it costs, and the two dials.** The headline follows what the test split can measure, not
-how much of the data's weight each order carries: on means-dominated data the low orders are
-measurable and the high ones are not, and the measurable orders then count equally however
-their weights differ, so a model's misfit at order 1 and at the last measurable order weigh the
-same. On the samples of the Boltzmann machine of `examples/evaluation.py` (48 spins; a test split
-of 16 blocks of 512 rows) the data's weight clears three standard errors at 22 orders and 16
-of them are measurable, each carrying 6.2 % of the weight; the four candidates read normalized
-headlines of 0.55 (independent Bernoulli), 0.18 (the student), 0.013 (the dichotomized
-Gaussian) and 0.006 (the teacher), in the order the Gaussian kernel ranks them. The resolution *among good fits* lives where their
-differences do, at the orders whose structure is a few per cent of order 1's, and the per-order
-rows resolve it at once. `ratio` is
-the first dial: how many floors above a perfect sample a model that misses an order must read
-for the order to count — larger keeps fewer, more clearly measurable orders. `eps` is the
-second: the share of the weight that ignores the data, hence how forgiving the row is at the
-unmeasurable orders; `calibrate` refuses $\varepsilon = 0$, which would leave the row
-non-characteristic. Neither is a tuning parameter to fit to the candidates.
-
-## The estimator
-
-`blocked_scores` splits the reference sample once into $B$ blocks of $r$ rows and scores every
-model against the *same* blocks. Each block yields an exactly unbiased U-statistic estimate of
-$\mathrm{MMD}^2$ — the within-sample terms over ordered off-diagonal pairs, the cross term over
-all $r^2$ pairs — so the $B$ values carry finite-sample uncertainty, and sharing the blocks pairs
-every comparison: in each per-block difference between two arms the within-reference term
-cancels exactly and the reference-driven noise drops out, the classical common-random-numbers
-variance reduction ([Methods](#methods)). Each block pair is reduced once to its
-Hamming-distance histogram — the Gram of $\pm 1$ spins is an exact integer in the sample's own
-floating dtype while $n$ fits its mantissa, and `torch.histc` counts the distances into unit bins
-centered on the integers, exact while a block pair's $r^2$ pairs fit too ($2^{24}$ in float32, so
-$r \le 4096$ there; $2^{53}$ in float64) — and every kernel's U-statistic is a dot product of its
-profile row with those counts, so the complete battery costs one $(K, n+1)$ matrix-vector
-product per block pair. Nothing is cast: the table is allocated in the sample's dtype
-(`kernel_profiles(n, x.dtype, x.device)`), and the sample, the models, and the table must agree.
-`Evaluator.blocked(xqueries, split)` is `blocked_scores` with the split as the reference, the
-split's cached histograms, and the battery in force as the table; `score` and `uniform_score`
-are its means and standard errors over blocks.
-
-**Preconditions.** Unbiasedness and valid standard errors need IID rows within each sample and
-independence between samples. Exchangeability alone does not suffice — a mixture of IID laws is
-scored as the mixture of per-component discrepancies — and shuffling a *correlated* source
-(consecutive Markov-chain states, the reads of one hardware submission) removes only the
-*blocking* bias, the inflation that comes from blocks that are each a different generator, not
-the dependence itself: a residual floor remains, measurable by scoring a held-out split of the
-same source as a model. A merely structured storage order of independent rows (a file sorted by label, or
-grouped by writer) is the benign case: one permutation restores everything.
-
-**One knob.** `block_size` is $r$; $B = m/r$ must be at least 8 for every split so that each
-block standard deviation rests on at least seven degrees of freedom. Work is $O(m r)$ per model,
-shared by every kernel; near an exact match the smallest resolvable misfit scales like
-$1/\sqrt{m r}$. The default 4096 is sized for large samples (a 60,000-row sample trimmed to
-57,344 rows gives 14 blocks); the example's 8,192-row test split uses 512-row blocks for 16.
-
-**Rules that keep scores comparable.** (1) Gate for novelty first: no two-sample score detects
-memorization (a model that replays rows of the data's law scores at the data-versus-data
-floor, as well as any model can), so check that a candidate that saw the data does not replay
-it before its scores mean anything. (2) One evaluator and
-one split per comparison — the same rows in the same order, identically shaped samples, one
-block size and one set of kernel weights fixed before the scored rows are seen. (3) Sampler
-settings that define the target distribution (a QPU's `auto_scale`, its annealing schedule) stay
-fixed across candidates.
-
-## The training loss and the `KravchukSums` derivation
-
-`compute_loss(xquery, block_size=None, x=None, split="train")` is the battery as a loss, the
-`maximum_mean_discrepancy_loss` of `dwave.plugins.torch.nn.functional` with the evaluator's
-kernel weights and a reference batch of a split. `xquery` is a batch of $m$ generated rows
-(hard spins, or *soft* spins with entries in $[-1, 1]$, a `tanh` output or the straight-through
-spins of `gumbel_spins`) with or without autograd history. `x` is a reference batch of the same shape from
-the data; by default a fresh random draw of $m$ distinct rows of the split (unseeded, like
-everything in this repository; the batch may not exceed the split's rows), or pass the rows
-your data loader produced. With `block_size=None` the whole batch is one block, the plain
-U-statistic over all $m(m-1)$ within-sample pairs and $m^2$ cross pairs; a divisor
-`block_size` $\ge 2$ of $m$ (anything else raises `ValueError`) cuts both batches into
-$m/\texttt{block\_size}$ blocks, scored block against block and averaged (the paired
-construction of `score`), with Gram work and memory falling from $O(m^2)$ to
-$O(m \cdot \texttt{block\_size})$. The result
-has $n + 1$ entries in the batch's dtype — which the reference batch must share; nothing is
-cast — each back-propagating into `xquery`: `loss[profile].backward()`. With kernel weights held,
-`loss[0]` is the alpha row, $\alpha$ applied to the order entries.
-
-The rest of this section derives the one piece of the loss that is not plain autograd, the
-`KravchukSums` function of `dwave.plugins.torch.kernels`, step by step.
-
-### Motivation: autograd is correct here, and too hungry
-
-The kernels are functions of a distance, and a distance is a function of an inner product, so
-the whole loss is differentiable with ordinary torch operations — the Gaussian row is a single
-`exp`, and the order rows come from a three-term recurrence that is nothing but multiplications
-and additions. Written that way, autograd gives the right gradient. The cost is memory. To
-differentiate a recurrence, autograd keeps every intermediate it will need in the backward pass:
-one row $R_k$ per order, each a vector over all $E$ Gram entries, so the graph holds about
-$(n + 1) \cdot E$ floats between forward and backward. A single-block loss on a 1024-row batch
-has $E \approx 2m^2 \approx 2 \times 10^6$ entries across its two differentiable terms; at
-$n = 279$ that is $280 \times 2 \times 10^6$ floats — about $4.7$ GB in float64 — for one loss
-evaluation. Blocking helps only linearly: with $m/\texttt{block\_size}$ blocks the total is
-$E \approx 2 m \cdot \texttt{block\_size}$, still multiplied by $n + 1$.
-
-`KravchukSums` removes the factor $n + 1$. Its forward pass returns only the $n + 1$ sums the
-loss needs, keeping nothing but the distances; its backward pass recomputes the rows in one more
-sweep, carrying their derivatives alongside, and accumulates the gradient into a single vector
-of length $E$. Memory is about a dozen length-$E$ vectors per call — the two differentiable
-terms are separate calls of about $10^6$ entries each, so roughly $0.1$ GB in the example
-above — and the sweep runs in the batch's dtype. The price is a hand-written backward, which is
-why it is proved correct
-([Step 6](#step-6--the-two-sweeps-assembled-and-the-proof-that-backward-is-the-gradient)) and
-verified against finite differences ([Step 7](#step-7--what-the-tests-pin)).
-
-### Step 1 — kernels as functions of the inner product
-
-For spins $x, y \in \{-1,+1\}^n$ the Hamming distance is $d_H(x, y) = (n - \langle x, y \rangle)/2$,
-so every profile $f(d_H)$ is a function of the Gram entry $\langle x, y \rangle$. The Gaussian row
-is $f_0(d) = e^{-d/\sqrt{n}}$ and the order-$k$ row is
-
-$$
-R_k(d) = \frac{K_k(d)}{\binom{n}{k}}, \qquad K_k(d) = \sum_{j} (-1)^j \binom{d}{j} \binom{n-d}{k-j}.
-$$
-
-For a *soft* batch the Gram entry is real, and we define $d := (n - \langle x, y \rangle)/2 \in [0, n]$
-and evaluate the same formulas. This is a modeling choice, not a theorem: at hard spins it is the
-exact kernel, in between it is a smooth function of $x$ and $y$ through their inner product
-alone, and the loss built from it is a smooth surrogate whose minimizers at the corners of the
-cube are the hard-spin ones. The Gaussian row's extension $e^{-(n - \langle x, y \rangle) / (2 \sqrt n)}$
-is a positive-definite kernel on soft points as well (the exponential of an inner product), so
-the headline stays a squared MMD between the corners; the order rows' extensions, polynomials in
-the inner product, are not positive definite off the corners (a Gram of the order-2 extension on
-random `tanh` points has negative eigenvalues), so the order entries of a soft-spin loss are
-smooth extensions of the hard-spin estimates, not squared MMDs of the soft points. What the
-module owes the caller is exactness at hard spins and smoothness in between; Steps 2 and 5
-deliver both.
-
-### Step 2 — the recurrence, and why it holds at real distances
-
-Kravchuk polynomials satisfy the three-term recurrence in the degree,
-
-$$
-(k+1)\, K_{k+1}(d) = (n - 2d)\, K_k(d) - (n - k + 1)\, K_{k-1}(d), \qquad K_0 = 1,\ K_1(d) = n - 2d.
-$$
-
-Both sides are polynomials in $d$ (a generalized binomial $\binom{d}{j}$ is a polynomial of
-degree $j$), and two polynomials that agree at the $n + 1$ integers $d = 0..n$ — more points than
-their degree — are identical, so the identity holds at every real $d$. Dividing by
-$\binom{n}{k+1} = \binom{n}{k}\,\frac{n-k}{k+1}$ and using $\binom{n}{k-1} = \binom{n}{k}\,\frac{k}{n-k+1}$
-turns it into the normalized recurrence the code runs:
-
-$$
-R_{k+1}(d) = \frac{(n - 2d)\, R_k(d) - k\, R_{k-1}(d)}{n - k}, \qquad R_0 = 1,\ R_1(d) = \frac{n - 2d}{n}.
-$$
-
-At integer $d$ every $R_k$ is an average of $\pm 1$ parity agreements, so it lies in $[-1, 1]$ and
-nothing overflows, unlike the raw $K_k$, which exceeds the float range past
-$\binom{n}{k} \sim 10^{308}$. The sweep is numerically stable while $k \le \lfloor n/2 \rfloor$,
-where $\binom{n}{k}$ still grows; past the middle it divides rounding noise by a vanishing band
-size and diverges (run past the middle at $n = 100$, it once returned $7 \times 10^{10}$ for
-$R_{100}(1)$ instead of $-1$). Step 5 handles those rows; `TestProfiles` pins every row of the
-shipped tables against exact big-integer arithmetic up to $n = 200$, with spot checks at
-$n = 4800$.
-
-### Step 3 — the sums, and the forward sweep
-
-A loss term is a *mean* kernel value over pairs: over the $r(r-1)$ ordered off-diagonal pairs
-within a block for the within-sample terms, over the $r^2$ pairs of two blocks for the cross
-term. Collect the $E$ distances of one such set into a vector $d_1, \dots, d_E$ and define
-
-$$
-S_k = \sum_{e=1}^{E} R_k(d_e), \qquad k = 0, \dots, n,
-$$
-
-so the mean under profile $k$ is $S_k / E$ and the Gaussian mean is $\sum_e e^{-d_e/\sqrt{n}} / E$.
-The forward pass sweeps $k$ upward with two live vectors, $R_{k-1}$ and $R_k$, writes $S_k$ as
-each row is produced, and discards the row. Time $O(E n)$, memory $O(E)$. The block's
-$\mathrm{MMD}^2$ under profile $k$ is then the familiar
-$\text{within}_x + \text{within}_y - 2\,\text{cross}$ of these means, and the loss averages the
-blocks. The within-reference term is a constant of the draw (`torch.no_grad`); the gradient comes
-from the within-batch and cross terms.
-
-### Step 4 — the gradient by the derivative recurrence
-
-**What a backward pass owes.** `KravchukSums` is a `torch.autograd.Function`: its forward maps
-the distance vector $d = (d_1, \dots, d_E)$ to the sums $S = (S_0, \dots, S_n)$, and its backward
-receives the *upstream gradient* $g_k = \partial L / \partial S_k$ of whatever scalar loss $L$ is
-later built from $S$ and must return the **vector-Jacobian product (VJP)**
-$\partial L / \partial d_e = \sum_k g_k\, \partial S_k / \partial d_e$ — the chain rule through the
-function, which autograd then continues through the Gram into the batch. Write $F_k$ for the
-function of one distance that the forward evaluates in row $k$, so that $S_k = \sum_e F_k(d_e)$:
-$F_k = R_k$ for the swept rows $k \le \lfloor n/2 \rfloor$, and the smooth reflection of Step 5
-for the rows above them. Every $F_k$ equals $R_k$ at integer distances, so Step 3 is unchanged
-at hard spins. Because $S_k$ depends on $d_e$ only through its $e$-th summand,
-
-$$
-\frac{\partial S_k}{\partial d_e} = F_k'(d_e),
-$$
-
-so the Jacobian of $S$ with respect to $d$ is the $(n + 1) \times E$ matrix with entries
-$F_k'(d_e)$, and the VJP is, entry by entry,
-
-$$
-\frac{\partial L}{\partial d_e} = \sum_{k=0}^{n} g_k\, F_k'(d_e). \qquad (\star)
-$$
-
-Backward must produce $(\star)$ for every $e$ without holding the $n + 1$ rows. The lemma below
-and Lemma 2 of Step 5 supply the derivatives $F_k'$; Step 6 proves that the sweep assembles
-$(\star)$ exactly.
-
-**Lemma 1 (the derivative recurrence).** For the swept rows,
-
-$$
-R'_{k+1}(d) = \frac{(n - 2d)\, R'_k(d) - 2\, R_k(d) - k\, R'_{k-1}(d)}{n - k}, \qquad R'_0 = 0,\ R'_1 = -\frac{2}{n}.
-$$
-
-*Proof.* $R_0 = 1$ and $R_1(d) = (n - 2d)/n$ give the two starting derivatives directly. Fix
-$k \ge 1$ and differentiate the normalized recurrence of Step 2, in the form
-$(n - k)\, R_{k+1}(d) = (n - 2d)\, R_k(d) - k\, R_{k-1}(d)$, with respect to $d$: the factors
-$n - k$ and $k$ are constants, and the product rule on $(n - 2d)\, R_k(d)$ gives
-$-2\, R_k(d) + (n - 2d)\, R_k'(d)$, so
-$(n - k)\, R_{k+1}'(d) = (n - 2d)\, R_k'(d) - 2\, R_k(d) - k\, R_{k-1}'(d)$; divide by $n - k > 0$.
-The forward *defines* its swept rows by the recurrence of Step 2, so by induction on $k$ each is
-a polynomial in $d$ — a finite composition of sums and products of polynomials — and the
-differentiated recurrence is the derivative of exactly the function the forward computes; that
-this function is also the Kravchuk polynomial is Step 2, not an assumption here. $\blacksquare$
-
-The backward pass therefore runs the sweep of Step 3 once more, carrying the four vectors
-$(R_{k-1}, R_k, R'_{k-1}, R'_k)$, and adds $g_k\, R'_k$ into a running vector as each derivative
-is produced. Nothing is saved between forward and backward except $d$ itself
-(`save_for_backward`), so the backward's memory is again a handful of length-$E$ vectors.
-
-### Step 5 — the rows past $n/2$: the reflection and its derivative
-
-At integer distances the upper half of the ladder is the lower half in disguise:
-
-$$
-R_{n-k}(d) = (-1)^d\, R_k(d), \qquad d \in \{0, \dots, n\}.
-$$
-
-**Proof.** Fix two spin vectors $x, y \in \{-1,+1\}^n$ and let $D = \{i : x_i \ne y_i\}$ be the
-set of coordinates where they disagree, so $|D| = d_H(x, y) = d$. For any index set $S$ the
-product of the two parities is $\chi_S(x)\,\chi_S(y) = \prod_{i \in S} x_i y_i$, and the factor
-$x_i y_i$ is $-1$ exactly when $i \in D$, so
-
-$$
-\chi_S(x)\,\chi_S(y) = (-1)^{|S \cap D|}.
-$$
-
-Summing over the $\binom{n}{k}$ sets of size $k$ and grouping them by $j = |S \cap D|$ — $j$
-elements chosen inside $D$, $k - j$ outside — gives
-$K_k(d) = \sum_{|S| = k} (-1)^{|S \cap D|} = \sum_j (-1)^j \binom{d}{j} \binom{n - d}{k - j}$: the
-closed form of Step 1, and the reason the kernel depends on $x, y$ only through $d$. Now
-complement. The map $S \mapsto S^c = [n] \setminus S$ is a bijection from the $k$-subsets of
-$[n]$ onto the $(n-k)$-subsets, and a complement meets $D$ in the elements $S$ misses, so
-$|S^c \cap D| = d - |S \cap D|$. Hence
-
-$$
-K_{n-k}(d) = \sum_{|T| = n-k} (-1)^{|T \cap D|} = \sum_{|S| = k} (-1)^{\,d - |S \cap D|} = (-1)^d \sum_{|S| = k} (-1)^{|S \cap D|} = (-1)^d\, K_k(d),
-$$
-
-and dividing by $\binom{n}{n-k} = \binom{n}{k}$ gives $R_{n-k}(d) = (-1)^d\, R_k(d)$. The
-identity is pointwise — a count of signs over index sets, with no distribution involved — so it
-holds at every integer distance $d = 0, \dots, n$, that is, for every pair of hard spins.
-$\blacksquare$
-
-The second equality is the character identity behind the sketch one usually sees: since
-$\chi_{S^c} = \chi_{[n]}\,\chi_S$ for the global parity $\chi_{[n]}(x) = \prod_i x_i$, each
-complement's agreement is the original's times $\chi_{[n]}(x)\,\chi_{[n]}(y) = (-1)^{d}$. A second
-route confirms it algebraically: $K_k(d)$ is the coefficient of $z^k$ in
-$(1 - z)^d (1 + z)^{n-d}$ (expand both factors and match the closed form), the coefficient of
-$z^{n-k}$ in a degree-$n$ polynomial $P$ is the coefficient of $z^k$ in $z^n P(1/z)$, and
-$z^n (1 - 1/z)^d (1 + 1/z)^{n-d} = (z - 1)^d (z + 1)^{n-d} = (-1)^d (1 - z)^d (1 + z)^{n-d}$.
-Two rows come out in closed form as a check: $R_n(d) = (-1)^d$ from $R_0 = 1$, and
-$R_{n-1}(d) = (-1)^d (n - 2d)/n$ from $R_1$; the tests pin both against the table. The
-first-principles note states the same result as its Proposition 6.4 and walks through it on a
-small example.
-
-The table in `kernel_profiles` uses the identity as is, filling the rows above $n/2$ from the
-stable half of the sweep. For real $d$ the factor $(-1)^d$ has no meaning, so we choose its
-smooth extension $\cos(\pi d)$, which equals $(-1)^d$ at every integer, and *define* the
-reflected rows by
-
-$$
-F_{n-k}(d) := \cos(\pi d)\, R_k(d), \qquad k \le \lfloor n/2 \rfloor,
-$$
-
-computed from the stable half of the sweep — written $F$, in the notation of Step 4, because it
-is the function the forward evaluates in row $n - k$: equal to the polynomial $R_{n-k}$ at every
-integer, different from it elsewhere.
-
-**Lemma 2 (the reflected derivative).**
-
-$$
-F_{n-k}'(d) = \cos(\pi d)\, R_k'(d) - \pi \sin(\pi d)\, R_k(d).
-$$
-
-*Proof.* The product rule, with $\frac{\mathrm{d}}{\mathrm{d}d} \cos(\pi d) = -\pi \sin(\pi d)$
-and $R_k'$ from Lemma 1. $\blacksquare$
-
-At integer $d$ the sine vanishes and the reflected derivative is $(-1)^d R_k'(d)$ — the
-derivative of the extension, not of the degree-$(n-k)$ polynomial the unstable sweep would aim
-at. The extension is a different smooth function that agrees with the exact kernel at every hard
-spin — which is all the loss owes (Step 1) — and it costs nothing. Coverage is complete for both
-parities of $n$ (Lemma 3 of Step 6 makes it precise): the sweep produces
-$j = 0..\lfloor n/2 \rfloor$, and the reflections fill $k = n - j$ for every $j$ with
-$n - j > \lfloor n/2 \rfloor$, that is $k = \lfloor n/2 \rfloor + 1, \dots, n$.
-
-### Step 6 — the two sweeps, assembled, and the proof that `backward` is the gradient
-
-Forward, for a distance vector $d$ of length $E$: start $R_0 = 1$, $S_0 = E$; if $n > \lfloor n/2 \rfloor$
-also $S_n = \sum_e \cos(\pi d_e)$; then $R_1$, $S_1$, and its reflection $S_{n-1}$; then for
-$k = 1, \dots, \lfloor n/2 \rfloor - 1$ produce $R_{k+1}$ from $(R_k, R_{k-1})$, write $S_{k+1}$
-and, when $n - k - 1 > \lfloor n/2 \rfloor$, $S_{n-k-1} = \sum_e \cos(\pi d_e)\, R_{k+1}(d_e)$.
-Backward, given $g_0, \dots, g_n$: run the same sweep carrying derivatives, and for each swept
-row $j$ add $g_j\, R'_j$ and, when its reflection $n - j$ exists,
-$g_{n-j}\,\big(\cos(\pi d)\, R'_j - \pi \sin(\pi d)\, R_j\big)$ into the gradient. Both passes cost
-$O(E n)$ flops with $O(E)$ memory. The Gaussian row and the reduction from the Gram to $d$ stay
-in plain autograd, and the alpha row of a calibrated evaluator is the weighted sum of the order
-means, formed after the sums.
-
-**Lemma 3 (every row exactly once).** Let $h = \lfloor n/2 \rfloor$. The sweep visits
-$j = 0, 1, \dots, h$; it writes row $j$ directly and row $n - j$ as its reflection exactly when
-$n - j > h$. Every index $k \in \{0, \dots, n\}$ is written exactly once.
-
-*Proof.* The direct writes are $\{0, \dots, h\}$. The map $j \mapsto n - j$ is a bijection from
-$\{0, \dots, h\}$ onto $\{n - h, \dots, n\}$, and the condition $n - j > h$ keeps exactly the
-part of its image inside $\{h + 1, \dots, n\}$. For even $n = 2h$ the image is
-$\{h, \dots, 2h\}$ and the condition drops the single point $j = h$, whose reflection is itself,
-leaving $\{h + 1, \dots, 2h\}$; for odd $n = 2h + 1$ the image is $\{h + 1, \dots, 2h + 1\}$
-and the condition drops nothing. In both cases the direct and the reflected writes partition
-$\{0, \dots, n\}$. $\blacksquare$
-
-The forward and the backward test the same condition on the swept index (`dim - k > half` in
-`kernels.py`), so they agree row by row on which function $F_k$ each output is. The sums run
-over the last axis of `d`, so one sweep also serves the row sums of the `SquaredMMD` statistic.
-
-**Theorem (the backward pass returns the gradient).** For any upstream gradient $g$, the vector
-`backward` returns has $e$-th entry $\sum_{k=0}^{n} g_k\, F_k'(d_e)$ — the VJP $(\star)$ of
-Step 4, the exact derivative of the loss with respect to the distance $d_e$ for the functions
-$F_k$ the forward computes.
-
-*Proof.* Fix $e$. Every operation of the backward sweep is elementwise in $e$ — products with the
-scalars $g_k$, sums of vectors, and the recurrences — so it suffices to follow the $e$-th entry
-of the running vector, which starts at zero. In exact arithmetic the pair the sweep carries at
-index $j$ is $(R_j(d_e), R_j'(d_e))$: true at $j = 0$ and $j = 1$ by the initial values, and
-propagated by the recurrence of Step 2 and Lemma 1. At index $j$ the sweep adds
-$g_j\, R_j'(d_e) = g_j\, F_j'(d_e)$, since $F_j = R_j$ for $j \le h$; if $n - j > h$ it also adds
-$g_{n-j} \big( \cos(\pi d_e)\, R_j'(d_e) - \pi \sin(\pi d_e)\, R_j(d_e) \big) = g_{n-j}\, F_{n-j}'(d_e)$
-by Lemma 2, since $F_{n-j}(d) = \cos(\pi d)\, R_j(d)$ is what the forward wrote into $S_{n-j}$.
-By Lemma 3 every $k \in \{0, \dots, n\}$ receives exactly one such term, so after the sweep the
-entry is $\sum_{k=0}^{n} g_k\, F_k'(d_e)$, which is $(\star)$. The second return value is
-`None`: `dim` is an integer, not a tensor that carries a gradient. $\blacksquare$
-
-Three remarks. First, the theorem is about the *surrogate*: `backward` differentiates exactly
-the functions the forward evaluates, which is the contract a `torch.autograd.Function` owes and
-what `gradcheck` tests; at hard spins the reflected rows' derivative is that of the smooth
-extension, $(-1)^d R_j'(d)$, and the loss is a smooth surrogate there, as Step 1 says. Second,
-the memory claim of the Motivation is read off the proof: at any moment the sweep holds the two
-carried rows and their derivatives, the pair being formed, $\cos(\pi d)$, $\sin(\pi d)$,
-$n - 2d$, and the running gradient — about a dozen vectors of length $E$, whatever $n$ is. Third,
-the VJP form is why the alpha row costs nothing extra: `loss[k].backward()` for one order sends
-a $g$ with a single nonzero entry, while the alpha row sends $g_j \propto \alpha_j$ for every
-$j \ge 1$, and one sweep serves both at the same $O(E n)$ cost, since every term of $(\star)$ is
-formed anyway.
-
-### Step 7 — what the tests pin
-
-`tests/test_kernels.py` and `tests/test_evaluation.py` hold the derivation to account. At integer distances the sums
-reproduce every row of `kernel_profiles(n)` exactly, reflected rows included (in float64,
-$\cos(\pi d)$ is exactly $\pm 1$ at integers). `torch.autograd.gradcheck` compares the
-hand-written backward — the VJP $(\star)$ of Step 4, proved exact in Step 6 — with finite
-differences at random real distances for even and odd $n$, so both cases of Lemma 3 are
-exercised; more sharply, for an arbitrary upstream gradient the backward agrees to $10^{-13}$
-with autograd run through the same rows written out in plain tensor operations — the Theorem
-checked directly. On hard spins, `compute_loss` equals the histogram estimator of
-`blocked_scores` to $10^{-8}$, profile by profile, single-block and blocked, with and without
-kernel weights. A soft float64 batch passes an end-to-end `gradcheck` of the whole loss through
-the Grams, the sweep, and the Gaussian row.
+The toy law has closed-form moments, so every estimate has a known target. Each row is
+a fixed random pattern (with probability `plus` = 0.7) or its negation, and every spin is then
+flipped independently with probability `flip` = 0.2. The mean squared moment of order $k$ is
+$0.36^k$ for even $k$ and $0.16 \cdot 0.36^k$ for odd $k$.
+
+## Reading a result
+
+Three readings turn the entries of `score` and `uniform_score` into statements about a model.
+
+**Signal against noise.** `scores[k] / se[k]` says by how many standard errors the model's misfit at
+order $k$ stands above zero. For its upper tail, Student's $t$ with $B - 1$ degrees of freedom is a
+conservative guide. In every simulated setting of [M5](#m5-the-blocked-estimator) a perfect model
+exceeded 3 less often than that $t$ does: in 0.1% to 0.3% of its entries at 16 blocks, and in 0.3%
+to 0.8% at 8 blocks. Negative estimates are part of a perfect model's behavior. An unbiased estimate
+of a quantity that is zero cannot stay above zero, and about half of a perfect model's entries came
+out negative in those simulations. Clipping at zero would bias every average, so nothing is clipped.
+
+**Captured fraction.** `1 - scores[k] / data[k]`, with `data` from `uniform_score()`, is 1 for a
+model that reproduces every order-$k$ moment and 0 for a model with none. It is negative when
+the model's moments are farther from the data's than zero is, for example with the wrong sign.
+It is not linear in the strength of the structure: a model whose moments are all half the data's
+captures $1 - (1 - 1/2)^2 = 0.75$. Read it only where `data[k]` stands many standard errors
+above zero; elsewhere it is a ratio of two noises.
+
+**Normalized headline.** `scores[0] / data[0]` is the fraction of the data's distance from the
+uniform distribution that the model left unexplained, under the headline kernel. One minus it
+is the headline's captured fraction. A headline has no unit of its own, so report one of these
+two ratios and say which.
+
+![Line chart of the same five series restricted to interaction orders 1 to 12. The data's line and the independent-Bernoulli line nearly coincide from order 3 on, after the independent line starts far lower at order 1. The student's line runs below them and closes most of the gap by order 12. The dichotomized-Gaussian line lies far below the data's line at every order. The teacher's line jumps between points above the shaded band at orders 1, 3 and 5 and points at the bottom of the chart at orders 2, 4 and 6, then stays inside the band; its error bars reach the bottom of the chart at every order.](media/fourier_weights_low.png)
+
+*Figure 2. The first 12 orders of Figure 1 (`fourier_weights_low.png`), where the data carry
+most of their weight. The student's gap to the data's line narrows as the order grows, the
+dichotomized Gaussian stays far below it, and the teacher's bars include zero at every order.*
+
+The example prints the captured fractions behind Figure 2, at five orders and for the Gaussian
+headline:
+
+| Candidate | $k = 1$ | $k = 2$ | $k = 3$ | $k = 4$ | $k = 6$ | Gaussian headline, captured |
+| --- | --- | --- | --- | --- | --- | --- |
+| independent Bernoulli | 0.992 | 0.174 | 0.133 | 0.021 | 0.002 | 0.379 |
+| dichotomized Gaussian | 0.994 | 0.997 | 0.959 | 0.983 | 0.963 | 0.989 |
+| student, 25 steps | 0.960 | 0.824 | 0.761 | 0.612 | 0.435 | 0.828 |
+| the teacher | 0.987 | 1.001 | 0.984 | 1.002 | 1.004 | 0.995 |
+
+The printout carries no uncertainties. The bars of Figure 2 carry them for the orders, and the
+teacher's values there differ from 1 by less than its bars. Two rows show what a captured
+fraction does not mean. The
+independent model captures 17% at order 2 without modelling any interaction, because moments
+are raw products: a law with nonzero means has nonzero moments at every order. The dichotomized
+Gaussian is built from means and pairwise moments only, yet captures about 96% to 98% at orders
+3, 4 and 6 of this teacher. Much of this data's high-order weight thus follows from its
+low-order structure. A candidate's high-order entries therefore count as evidence of learned
+high-order structure only where they beat such baselines.
+
+**What a standard error is, and is not.** It is the standard error of the mean of $B$
+independent block estimates. It covers the sampling noise of the reference rows and of the
+model's rows, for this model as it stands. It does not cover the variation between training
+runs or sampler settings. It rests on $B - 1$ degrees of freedom, at least 7. The errors of two
+models scored against one reference are not independent, so compare two models through their
+per-block difference ([Blocks and paired comparisons](#blocks-and-paired-comparisons)). Near a
+match the block estimates are skewed, and `scores / se` is then a descriptive signal-to-noise
+ratio, not a Student $t$ statistic. The entries of one result are also correlated with each
+other, strongly so in the toy ([M5](#m5-the-blocked-estimator)). A run of entries of one sign
+is therefore not as many independent pieces of evidence as it has entries. With `dim + 1`
+entries on one page, some exceed 2 standard errors by chance.
+
+## Which orders a kernel sees
+
+Every kernel of the battery weighs the interaction orders in its own way, and a score can only
+report a mismatch at an order its kernel weighs. In formulas, a squared MMD is a sum
+$\sum_j \lambda_j E_j$ ([M3](#m3-the-maximum-mean-discrepancy-and-proper-scores)). Here $E_j$ is
+the *mismatch energy* at order $j$, the sum of the squared moment differences of that order.
+The number $\lambda_j \ge 0$ is the kernel's *eigenvalue* at order $j$: the price it puts on one
+unit of mismatch energy there.
+
+- An **order-$k$ kernel** has a single nonzero eigenvalue, at order $k$. Its score is exactly
+  the order-$k$ entry discussed above, and it is blind to every other order by design.
+- The **Gaussian kernel** $e^{-d / \sqrt n}$, the default headline, has a positive eigenvalue at
+  every order. The eigenvalues fall geometrically: each is $1 / \tanh(1 / (2 \sqrt n))$ times
+  smaller than the one below, a factor of 13.9 at 48 spins and of 138.6 at 4,800.
+- The **alpha row** has the eigenvalue $\alpha_k / \binom{n}{k}$ at order $k$, set by the
+  weights `alpha` that you give it or that `calibrate` fits
+  ([Calibrating the headline](#calibrating-the-headline)).
+
+![Two panels, for 48 and for 4,800 spins, of the normalized eigenvalue of a kernel at interaction orders 1 to 32, on a symmetric-log axis from 1 down to 1e-16. A dotted line labelled order k stays at 1 at every order. A dash-dot line for the Gaussian kernel starts near 1 at order 1 and falls as a straight line, reaching the shaded band at zero near order 15 in the left panel and near order 9 in the right panel, where it stays.](media/kernel_spectra.png)
+
+*Figure 3. The eigenvalue of each fixed kernel at each order, divided by the kernel's sum of
+eigenvalues over the orders (`kernel_spectra.png`), at 48 and at 4,800 spins. The order kernels
+form the dotted unit line: each has its whole sum at its own order, and the end labels mark the
+first and the last order kernel drawn. The Gaussian kernel's eigenvalues fall geometrically and
+drop below $10^{-16}$, the resolution of double precision, after order 14 at 48 spins and after
+order 8 at 4,800 spins. The figure's own text uses the code's words. A kernel's "Walsh
+spectrum" is its eigenvalues over the orders, and the "order ladder" is the set of order
+kernels. The "band size" of an order is its number $\binom{n}{j}$ of moments, and its "spectral
+mass" is its eigenvalue times that number. The "knee" is the last order above the threshold.*
+
+Figure 3 prices one unit of mismatch energy. How much energy a mismatch has at an order is a
+second matter. An order holds $\binom{n}{j}$ moments, so a mismatch spread evenly over all
+moments has most of its energy at the middle orders. The kernel's response to it at order $j$
+is the eigenvalue times $\binom{n}{j}$. At 48 spins the two views roughly agree that the
+Gaussian headline is a low-order summary. Order 1 holds 93% of the eigenvalue sum, and the
+response to a spread-out mismatch peaks at order 3, with 13% at order 1. At 4,800 spins they
+disagree. Order 1 holds 99% of the eigenvalue sum, while the response to a spread-out mismatch
+is centered near order 34 ([M4](#m4-the-battery)). What the Gaussian headline responds to thus
+depends on the dimension and on how a mismatch is spread over the moments. The per-order
+entries do not have this dependence, which is why every result carries them.
+
+## Blocks and paired comparisons
+
+The evaluator cuts the reference once and scores every model against the same blocks. Scoring
+several models in one `blocked` call returns the per-block estimates, from which any comparison
+between models inherits a standard error of its own. The README works an example:
+[Compare two models on the same blocks](../dwave/plugins/torch/evaluation/README.md#compare-two-models-on-the-same-blocks).
+
+Sharing the blocks is deliberate. The reference's own contribution to a block estimate cancels
+exactly in a per-block difference, so a gap between two similar models is resolved sooner than
+their separate standard errors suggest ([M5](#m5-the-blocked-estimator)).
+
+Choosing `block_size` trades three things. Larger blocks lower the noise floor, which scales as
+$1 / \sqrt{\text{rows} \cdot r}$. They also raise the cost, which grows as
+$\text{rows} \cdot r \cdot n$, and they leave fewer blocks for the standard error. The evaluator
+accepts no fewer than 8 blocks, and this page uses 16: with 8, the ratio `scores / se` of a
+perfect model has heavier tails ([M5](#m5-the-blocked-estimator)).
+
+## Calibrating the headline
+
+The Gaussian headline's balance between orders is fixed by the dimension, not by the data. The
+alternative is an alpha row fitted by `calibrate`. It puts equal weights on the orders at which
+a sample of the reference's size can tell a model that misses the order from one that
+reproduces it. All other orders share a small remainder. The README works an example:
+[Calibrate the headline](../dwave/plugins/torch/evaluation/README.md#calibrate-the-headline).
+
+The rule works order by order ([M9](#m9-the-calibration-rule)). An order is *measurable* when
+the data's Fourier weight there, which is what a model that misses the order would score, is
+itself distinguishable from zero and stands at least `ratio` noise floors above zero. The
+measurable orders share the total `1 - eps` of the `alpha` weights equally. The other orders
+share `eps`, so that no order is switched off.
+
+Three properties matter in use:
+
+- **The reference's rows are never read.** The weights depend on `train`, `val` and the block
+  counts alone. A kernel chosen from the rows it later scores is biased toward what those rows
+  happen to show, and unbiasedness is lost ([M5](#m5-the-blocked-estimator) measures the
+  effect). For the same reason, report scores only against references that the calibration did
+  not read, never against `train` or `val`. A training loss is an objective, not a reported
+  score, and may be computed against `train` under these weights.
+- **The calibrated headline is a plain average.** Its score is the `alpha`-weighted mean of the
+  per-order entries, so it adds no information to them. `shares` tells where its baseline lives:
+  in the toy, about 61% at order 2 and 27% at order 1.
+- **Fit once, then reuse.** Orders that barely pass or fail a test flip between calibrations (order
+  6 of the toy is measurable in most draws, order 5 in few). Save the `alpha` of the returned
+  `Calibration` and pass it to every evaluator and loss that should share the kernel. The tests
+  are made at the evaluator's `block_size`: at another block size the weights are still valid
+  weights, but no longer the rule's answer.
+
+In the example, 16 of the 48 orders are measurable, each with weight 0.062. The unexplained
+fractions `scores[0] / data[0]` under that headline are 0.546 for independent Bernoulli, 0.175
+for the student, 0.013 for the dichotomized Gaussian and 0.006 for the teacher's own sample.
+
+## Scoring with your own kernels
+
+`blocked_scores` accepts any stack of profiles: rows of `kernel_profiles`, a Gaussian kernel of
+another width, or a combination of order kernels. It is the estimator without the evaluator's
+conveniences, so it casts nothing and caches nothing. The README works an example:
+[Score with your own kernels](../dwave/plugins/torch/evaluation/README.md#score-with-your-own-kernels).
+
+A custom profile gives a proper score ([M3](#m3-the-maximum-mean-discrepancy-and-proper-scores))
+only if its eigenvalues $\lambda_j$ are nonnegative at every order $j \ge 1$.
+[M2](#m2-kernels-of-the-hamming-distance) gives the formula to compute them.
+
+## Training with the same kernels
+
+The battery doubles as a loss. `maximum_mean_discrepancy_loss` takes two samples and returns the
+same `dim + 1` estimates with gradients to both, so a generator can be trained on one entry and
+monitored on the others. Which entry to train on depends on what the generator emits. On soft
+spins, such as a `tanh` output, only the Gaussian headline and the entries of orders 1 and 2 are
+still squared MMDs, the last one from 4 spins on ([M10](#m10-the-loss-at-real-distances)).
+Every other entry is a kernel score at hard spins only. So is an alpha headline with weight on
+an order above 2, which every calibrated headline has. For those, round the soft spins with
+`nn.functional.straight_through_spins`: the loss then takes the exact estimate as its value,
+and the backward pass treats the rounding as the identity.
+
+A model that only emits samples, such as a Boltzmann machine or an annealer, has no path for
+that gradient. `expectation` supplies one: it returns the statistic of the samples and attaches
+a *score-function* gradient, which needs the samples and their energies but no derivative
+through the sampler. The *score* of that name is the gradient of a log-probability; it is
+unrelated to kernel scores. `SquaredMMD` is the statistic that makes this the gradient of the
+expected kernel score.
+
+The `schedule` of a `BlockSampler` lists, for each sweep, the *inverse temperature* $\beta$ of
+the law $e^{-\beta H}$ it samples from. The gradient assumes samples at $\beta = 1$
+([Limitations](#limitations)). The reference of `SquaredMMD` may itself be soft and receives an
+ordinary gradient, so an encoder that produces the reference and a Boltzmann machine that
+produces the samples can be trained by one loss.
+
+The README of `dwave.plugins.torch.nn` walks through both routes with code, from
+[Train against data with the MMD](../dwave/plugins/torch/nn/README.md#train-against-data-with-the-mmd)
+on. This module's README shows the loss under calibrated weights:
+[Train with the same kernels](../dwave/plugins/torch/evaluation/README.md#train-with-the-same-kernels).
 
 ## Methods
 
-**Propriety.** A scoring rule is *proper* when the truth minimizes its expected loss and
-*strictly proper* when it is the unique minimizer (Gneiting & Raftery, 2007). For the kernel
-score the induced divergence is $\tfrac12\,\mathrm{MMD}^2_\kappa(P, Q)$ (Gretton et al., 2012);
-strict propriety holds exactly when the kernel is *characteristic* (Sriperumbudur et al., 2010),
-which on $\{-1,+1\}^n$ is the spectral test "every Walsh eigenvalue of order $\ge 1$ is
-positive"; plain propriety is "every such eigenvalue is nonnegative". `gaussian` passes the
-strict test (and is universal, with a positive order-0 eigenvalue that $\mathrm{MMD}^2$ cancels
-anyway); each order kernel is a single positive band; an alpha row has eigenvalue
-$\alpha_k/\binom{n}{k}$ on band $k$ and no order-0 component, so a calibrated row — every weight
-positive by the floor — is characteristic. The spectral facts rest on Walsh–Fourier analysis on
-the hypercube (O'Donnell, 2014), with the Kravchuk polynomials as the eigenfunctions of the
-Hamming association scheme (Delsarte, 1973; MacWilliams & Sloane, 1977).
-The tests pin every eigenvalue by direct enumeration at $n = 8$ (`TestSpectra`).
+| Symbol | Meaning |
+| --- | --- |
+| $n$ | the number of spins, `dim` |
+| $x, y$ | spin vectors in $\lbrace -1, +1 \rbrace^n$ |
+| $P$, $Q$, $U$ | the data's distribution, the model's, and the uniform one |
+| $X, X'$ and $Y, Y'$ | independent draws of $P$ and of $Q$ |
+| $d$, $d_H(x, y)$ | a Hamming distance |
+| $r$, $B$ | rows per block, `block_size`, and number of blocks, `num_blocks` |
+| $[A]$ | 1 when the statement $A$ holds, 0 otherwise |
 
-**The Gaussian bandwidth.** $e^{-d_H/\sigma}$ is the hypercube heat kernel of Kondor & Lafferty
-(2002), with Walsh weight decaying geometrically at ratio $\tanh(1/(2\sigma))$. For independent
-coordinates the Hamming distance concentrates in an $O(\sqrt{n})$ band (Hoeffding, 1963), and a
-kernel whose scale does not track it degenerates toward a means-only comparison (Ramdas et al.,
-2015); $\sigma = \sqrt{n}$ keeps it non-degenerate at every $n$. For correlated data the choice
-was *measured* rather than argued: in the experiments this design was validated on, model
-ladders of known order and a held-out pseudolikelihood oracle were ranked with this kernel up to
-$n = 4800$, and the blocked estimate's deviations from exact population scores were
-standard-normal with its two-standard-error intervals covering at the nominal rate.
+### M1. Parities and Walsh coefficients
 
-**The estimator.** Each block is the unbiased U-statistic estimator of $\mathrm{MMD}^2$ of
-Gretton et al. (2012), with the machinery of Hoeffding (1948); scoring independent blocks and
-reading their spread is the B-test construction of Zaremba et al. (2013), whose standard errors
-here are plain sample statistics over independent blocks, valid at any $B \ge 8$. Sharing the
-reference blocks is the paired-comparison identity
-$\mathrm{Var}(A - B) = \mathrm{Var}\,A + \mathrm{Var}\,B - 2\,\mathrm{Cov}(A, B)$ with the
-covariance engineered by common random numbers, the same device behind the relative-MMD test of
-Bounliphone et al. (2016). For the uniform distribution the conditional mean embedding is the
-constant $\lambda_0 = \sum_d \binom{n}{d} 2^{-n} f(d)$ — zero for every order kernel,
-$((1 + e^{-1/\sqrt{n}})/2)^n$ for `gaussian` — so
-$\mathrm{MMD}^2_\kappa(P, U) = \mathbb{E}_P\,\kappa(X, X') - \lambda_0$, which in the Walsh basis
-is $\sum_{S \ne \emptyset} \lambda_{|S|} W_P[S]^2$: at entry $k$ the mean squared order-$k$
-coefficient (the expectation is under $P$, the data law; the coefficients are bookkeeping in the
-orthonormal Walsh basis). Near an exact match the per-block estimates are degenerate
-U-statistics with a weighted-$\chi^2$ limit, so `scores / se` is a descriptive ratio, not an
-exact test statistic. Under uniform data the per-block variance has a closed form
-($4/(r(r-1)) + 4/r^2$ in units of $1/\binom{n}{k}$ for a sampled model, $2/(r(r-1))$ for the
-analytic uniform arm), pinned by Monte Carlo in the tests; so is the selection bias of choosing
-the battery from the scored rows (`TestBatteryIndependence`).
+The *parity function* of a subset $S$ of the spins is the product $\chi_S(x) = \prod_{i \in S} x_i$,
+with $\chi_\emptyset = 1$; its *order* is the size $\lvert S \rvert$. Parities are also called
+Walsh characters. They multiply by symmetric difference, $\chi_S \chi_T = \chi_{S \triangle T}$,
+and a non-empty parity averages to zero under $U$. Hence the $2^n$ parities are orthonormal under
+$U$, $\mathbb E_U[\chi_S \chi_T] = [S = T]$, and every function of $n$ spins is a unique
+combination of them. This expansion is *Walsh-Fourier analysis*: a Fourier series with parities
+in place of sines.
 
-**The calibration.** Conditional on the calibration data, the weights are a fixed vector, so
-every headline is the exactly unbiased blocked estimate of $\mathrm{MMD}^2_\alpha$ and every
-comparison between candidates is paired on the same blocks. The gate is a pointwise
-three-standard-error lower confidence bound per order *and* a margin of `ratio` floors over the
-spread of a sample that reproduces the law: over many orders the first alone passes an
-occasional false survivor, and the second alone admits the middle orders, where the floor is
-nearly degenerate and an unresolved estimate exceeds it by chance — together they pass neither.
-The rule carries no band-size factor and divides by no standard error, the two mechanisms that
-collapse a data-driven weighting onto the central orders. `TestCalibrate` recomputes the gate and
-the two weight levels by hand from the returned record, checks the measurable set of a
-two-cluster mixture with an exact even-order spectrum, both forgiving bounds block by block, the
-invariance to the test split, the two dials and the floor's scaling with the block count, and the
-flat fallback with its warning.
+The *Walsh coefficient* of a distribution $P$ at $S$ is the moment
+$\hat P(S) = \mathbb E_P[\chi_S(X)]$. The coefficients determine the distribution,
 
-**Numerics of the table.** Each order row of the float64 table is the exact profile to about
-$2 \times 10^{-14}$ per entry (a float32 table to about $5 \times 10^{-7}$ up to $n = 200$ and
-about $2 \times 10^{-5}$ at $n = 4800$), which certifies a
-single band only while $\binom{n}{k}$ stays below about $5 \times 10^{13}$; past that, at central
-orders once $n$ reaches the low hundreds, a reading is exact in absolute terms but no longer
-attributable to order $k$ alone — those orders sit far below any practical noise floor anyway.
-The float64 `gaussian` row is exactly positive semi-definite for $n \le 16$; at larger $n$ its
-rounding errors leak into eigenvalues of either sign at the deep orders (from order 16 at
-$n = 24$, order 11 at $n = 200$), an effect of order $10^{-16}$ that moves no score beyond
-$4 \times 10^{-16}$. `TestExactTables` pins these bounds in rational arithmetic.
+$$
+P(x) = 2^{-n} \sum_{S} \hat P(S) \chi_S(x),
+$$
+
+with $\hat P(\emptyset) = 1$ for every $P$ and $\hat U(S) = 0$ for every non-empty $S$. The
+*Fourier weight* of $P$ at order $k$ is, in this package, the mean of $\hat P(S)^2$ over the
+$\binom{n}{k}$ subsets of size $k$. The weight at degree $k$ of [reference 2](#references) is
+the sum of those squares, $\binom{n}{k}$ times this mean.
+
+### M2. Kernels of the Hamming distance
+
+A kernel $\kappa(x, y) = f(d_H(x, y))$ that depends on two spin vectors only through their
+Hamming distance $d_H$ is called *Hamming-isotropic* in the code, and the vector
+$f = (f(0), \dots, f(n))$ is its *profile*.
+
+**Kravchuk polynomials.** For two vectors at distance $d$, the product $\chi_S(x) \chi_S(y)$ is
+$+1$ when an even number of the coordinates in $S$ differ and $-1$ otherwise. Summing over the
+subsets of size $k$, and counting those with $i$ differing coordinates, gives a function of $d$
+alone, the *Kravchuk polynomial* of degree $k$:
+
+$$
+K_k(d) = \sum_{\lvert S \rvert = k} \chi_S(x) \chi_S(y) = \sum_{i=0}^{k} (-1)^i \binom{d}{i} \binom{n - d}{k - i}.
+$$
+
+The battery uses the normalized form $R_k(d) = K_k(d) / \binom{n}{k}$, the average agreement of
+the order-$k$ parities. It satisfies $R_k(0) = 1$ and $\lvert R_k(d) \rvert \le 1$ at every
+integer distance.
+
+**Orthogonality.** For a fixed $x$ and a uniform $Y$, the distance $d_H(x, Y)$ follows the
+binomial law with $n$ trials of probability $1/2$, $b(d) = \binom{n}{d} 2^{-n}$. Expanding
+$K_j K_k$ into parities and using their orthonormality gives
+
+$$
+\sum_{d=0}^{n} b(d) R_j(d) R_k(d) = \frac{[j = k]}{\binom{n}{k}}.
+$$
+
+**Spectrum.** The $n + 1$ functions $R_0, \dots, R_n$ are therefore a basis of the profiles.
+Every profile expands as $f = \sum_j \lambda_j K_j$ with
+
+$$
+\lambda_j = \sum_{d=0}^{n} b(d) f(d) R_j(d),
+$$
+
+and substituting the definition of $K_j$ turns the expansion into
+
+$$
+\kappa(x, y) = \sum_{S} \lambda_{\lvert S \rvert} \chi_S(x) \chi_S(y).
+$$
+
+The parities are thus the eigenfunctions of every Hamming-isotropic kernel, with one eigenvalue
+$\lambda_j$ per order: the kernel's *Walsh eigenvalue* at order $j$, or its *spectrum* over the
+orders. The eigenvalue $\lambda_0 = \sum_d b(d) f(d)$ is the kernel's mean against the uniform
+distribution, which `uniform_kernel_mean` computes.
+
+### M3. The maximum mean discrepancy and proper scores
+
+Assume every $\lambda_j \ge 0$ and let $\varphi(x)$ be the vector with one entry
+$\sqrt{\lambda_{\lvert S \rvert}} \chi_S(x)$ per subset $S$. Then $\kappa(x, y)$ is the inner
+product of $\varphi(x)$ and $\varphi(y)$. The *kernel mean embedding* of a distribution is its
+mean feature vector $\mu_P = \mathbb E_P[\varphi(X)]$, whose entries are
+$\sqrt{\lambda_{\lvert S \rvert}} \hat P(S)$. The maximum mean discrepancy
+([reference 1](#references)) is the distance between two embeddings:
+
+$$
+\mathrm{MMD}^2_\kappa(P, Q) = \lVert \mu_P - \mu_Q \rVert^2 = \mathbb E \kappa(X, X') + \mathbb E \kappa(Y, Y') - 2 \mathbb E \kappa(X, Y) = \sum_{j=1}^{n} \lambda_j E_j,
+$$
+
+$$
+E_j = \sum_{\lvert S \rvert = j} \bigl( \hat P(S) - \hat Q(S) \bigr)^2 .
+$$
+
+$E_j$ is the mismatch energy at order $j$. The order-0 term is absent because
+$\hat P(\emptyset) = \hat Q(\emptyset) = 1$, so $\lambda_0$ never matters. The last equality
+holds for any real $\lambda_j$, by expanding the three expectations with the spectrum of M2.
+
+**Why this is a proper way to compare.** Consider the *scoring rule* that charges a model $Q$,
+at one observation $x$, the amount $s(Q, x) = \mathbb E \kappa(Y, Y') - 2 \mathbb E \kappa(x, Y)$.
+Its expectation over the data is
+$\mathbb E_P[s(Q, X)] = \mathrm{MMD}^2_\kappa(P, Q) - \mathbb E \kappa(X, X')$, and the last term
+does not involve $Q$. The squared MMD, whose estimates this page calls kernel scores, is thus
+the expected charge up to a constant. A scoring rule is *proper* when no model has a better
+expected charge than the data's own law. That holds here whenever $\lambda_j \ge 0$ for all
+$j \ge 1$, since then $\mathrm{MMD}^2 \ge 0$ with equality at $Q = P$. The rule is *strictly
+proper* when the data's law is the only minimizer. That holds when $\lambda_j \gt 0$ for all
+$j \ge 1$: a zero MMD then forces every Walsh coefficient of $Q$ to equal that of $P$, hence
+$Q = P$ by M1. A kernel with this property is called *characteristic*. A proper score cannot be
+improved by moving a model away from the data; a strictly proper one is minimized by the truth
+alone.
+
+### M4. The battery
+
+| Kernel | Profile $f(d)$ | Eigenvalue $\lambda_j$ | Squared MMD | Proper |
+| --- | --- | --- | --- | --- |
+| order $k$ | $R_k(d)$ | $[j = k] / \binom{n}{k}$ | $E_k / \binom{n}{k}$ | yes; blind to every order but $k$ |
+| Gaussian | $e^{-d / \sqrt n}$ | $\lambda_0 \rho^j$ | $\lambda_0 \sum_j \rho^j E_j$ | strictly |
+| alpha row | $\sum_k \alpha_k R_k(d)$ | $\alpha_j / \binom{n}{j}$, and 0 at $j = 0$ | $\sum_k \alpha_k E_k / \binom{n}{k}$ | yes; strictly when every $\alpha_k \gt 0$ |
+
+**Order kernels.** By orthogonality the profile $R_k$ has the single eigenvalue
+$1 / \binom{n}{k}$ at order $k$. Its squared MMD is the mean over the order-$k$ subsets of
+$(\hat P(S) - \hat Q(S))^2$: the mean squared error per order-$k$ moment. Each difference lies
+in $[-2, 2]$, so the value is at most 4. Against the uniform distribution it is the Fourier
+weight of $P$ at order $k$.
+
+**The Gaussian kernel and its bandwidth.** On spins $\lVert x - y \rVert^2 = 4 d_H(x, y)$, so
+$e^{-d / \sigma}$ is the Gaussian radial-basis-function kernel
+$\exp(-\lVert x - y \rVert^2 / (4 \sigma))$, with *bandwidth* $\sigma$ counted in spin flips.
+The kernel factorizes over coordinates. With $a = e^{-1 / \sigma}$, one coordinate contributes
+$a^{[x_i \ne y_i]} = \tfrac{1 + a}{2} + \tfrac{1 - a}{2} x_i y_i$, and expanding the product over
+the $n$ coordinates gives
+
+$$
+\lambda_j = \lambda_0 \rho^j, \qquad \lambda_0 = \Bigl( \frac{1 + a}{2} \Bigr)^n, \qquad \rho = \frac{1 - a}{1 + a} = \tanh \frac{1}{2 \sigma}.
+$$
+
+A kernel of the form $a^d$ is geometric in the Hamming distance, like the diffusion kernels of the
+hypercube ([reference 4](#references)). Every eigenvalue is positive, so the kernel is strictly
+proper. The battery fixes $\sigma = \sqrt n$. For rows with independent coordinates, the Hamming
+distance between two independent rows is a sum of $n$ independent indicators. By Hoeffding's
+inequality ([reference 3](#references)) it deviates from its mean by more than $t$ with probability
+at most $2 e^{-2 t^2 / n}$. Its fluctuations are thus of order $\sqrt n$, with standard deviation
+$\sqrt n / 2$ between uniform rows. A bandwidth of that order makes the kernel vary by a constant
+factor across the typical pairs of a sample, at every $n$. A much larger bandwidth makes the kernel
+nearly linear in $d$, which leaves only order 1; a much smaller one leaves only near-duplicate
+pairs.
+
+The bandwidth sets the balance between orders in two ways. The eigenvalue falls by the factor
+$\rho \approx 1 / (2 \sqrt n)$ from each order to the next. Multiplied by the $\binom{n}{j}$
+parities of each order, the eigenvalues form a binomial law over the orders:
+$\binom{n}{j} \lambda_j$ is the probability of $j$ successes in $n$ trials of probability
+$(1 - a) / 2$. Its mean is $n (1 - a) / 2 \approx \sqrt n / 2$.
+
+**The alpha row.** By linearity the combination $\sum_k \alpha_k R_k$ has eigenvalue
+$\alpha_k / \binom{n}{k}$ at order $k$, and its squared MMD is the same combination of the order
+entries. The same holds block by block: the alpha entry of every result equals `alpha @` the
+order entries. Its value at distance 0 is $\sum_k \alpha_k$, so weights that sum to 1 give the
+unit diagonal of the other kernels. A zero weight switches its order off.
+
+### M5. The blocked estimator
+
+For block $b$, write $x_1, \dots, x_r$ for the reference rows and $y_1, \dots, y_r$ for the
+model's rows. The block estimate under a kernel $\kappa$ is
+
+$$
+\widehat{\mathrm{MMD}^2_b} = \frac{1}{r (r - 1)} \sum_{i \ne j} \kappa(x_i, x_j) + \frac{1}{r (r - 1)} \sum_{i \ne j} \kappa(y_i, y_j) - \frac{2}{r^2} \sum_{i, j} \kappa(x_i, y_j).
+$$
+
+This is the unbiased two-sample estimate of [reference 1](#references), applied to one block.
+The first two terms are *U-statistics*: averages of a symmetric function over all pairs of
+distinct sample points. Leaving out the pairs $i = j$ is what makes such an average unbiased for
+the function's expectation over two independent draws. The score is the mean of the $B$ block
+estimates and its standard error their sample standard deviation over $\sqrt B$.
+
+**Property (exact unbiasedness).** Suppose that the rows of each sample are independent draws of
+its law, that the two samples are independent of each other, and that the kernel was fixed
+without looking at either. Then the expectation of $\widehat{\mathrm{MMD}^2_b}$ is
+$\mathrm{MMD}^2_\kappa(P, Q)$ exactly, for every $r \ge 2$ and every profile, proper or not. The
+reason is one line: under the assumptions
+$\mathbb E \kappa(x_i, x_j) = \mathbb E \kappa(X, X')$ for $i \ne j$, likewise for the $y$, and
+$\mathbb E \kappa(x_i, y_j) = \mathbb E \kappa(X, Y)$ for all $i, j$. The blocks hold disjoint
+rows, so the $B$ estimates are independent and identically distributed, and their mean has the
+usual standard error.
+
+The property can be checked exhaustively on three spins, where a block of two rows has only 64
+values. The snippet lays out every pair of blocks as the blocks of one long sample and weights
+each by its probability:
+
+```python
+import itertools
+
+from dwave.plugins.torch.evaluation import blocked_scores
+from dwave.plugins.torch.kernels import kernel_profiles
+
+states = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=3)), dtype=torch.float64)
+p, q = torch.rand(8, dtype=torch.float64), torch.rand(8, dtype=torch.float64)
+p, q = p / p.sum(), q / q.sum()                      # two arbitrary laws on three spins
+table = kernel_profiles(3)
+gram = table[:, ((3 - states @ states.T) / 2).long()]            # (4, 8, 8): every kernel value
+population = (torch.einsum("a,kab,b->k", p, gram, p) + torch.einsum("a,kab,b->k", q, gram, q)
+              - 2 * torch.einsum("a,kab,b->k", p, gram, q))      # the four squared MMDs
+
+pairs = torch.tensor(list(itertools.product(range(8), repeat=2)))          # every block of 2 rows
+x_blocks = pairs.repeat_interleave(64, dim=0)                    # all 64 * 64 pairs of blocks
+y_blocks = pairs.repeat(64, 1)
+weight = p[x_blocks].prod(dim=1) * q[y_blocks].prod(dim=1)       # probability of each pair
+every = blocked_scores(states[x_blocks.flatten()], {"q": states[y_blocks.flatten()]}, 4096, table)
+assert torch.allclose(every.scores[:, 0, :] @ weight, population, rtol=0, atol=1e-12)
+```
+
+**Spread.** When $Q = P$ the estimate is *degenerate*: its part that is linear in the rows
+cancels, and what remains is a sum over pairs. Its variance per block is
+
+$$
+\operatorname{Var} \widehat{\mathrm{MMD}^2_b} = v \Bigl( \frac{4}{r (r - 1)} + \frac{4}{r^2} \Bigr), \qquad v = \operatorname{Var} \tilde\kappa(X, X'),
+$$
+
+where $\tilde\kappa$ is the kernel centered in each argument,
+
+$$
+\tilde\kappa(x, y) = \kappa(x, y) - \mathbb E \kappa(x, X) - \mathbb E \kappa(X, y) + \mathbb E \kappa(X, X') .
+$$
+
+The standard error of a perfect model's score is therefore about
+$\sqrt{8 v / (\text{rows} \cdot r)}$: this is the noise floor, and larger blocks lower it.
+Expanding $\tilde\kappa$ in parities gives
+
+$$
+v = \sum_{S, T} \lambda_{\lvert S \rvert} \lambda_{\lvert T \rvert} \operatorname{Cov}_P(\chi_S, \chi_T)^2 .
+$$
+
+Under the uniform law the parities are uncorrelated and $v = 1 / \binom{n}{k}$ for the order-$k$
+kernel. For other laws $v$ differs: for the toy it is 2 to 25 times that value at orders
+1 to 6. In practice the floor is not predicted but measured: score a held-out split of the data
+as a model and read its `se`, or use `Calibration.noise`.
+
+The block estimates of a perfect model are skewed, and so is `scores / se`. The table gives the
+simulated frequencies of that ratio for an exact model, beside the tails of Student's $t$ with
+$B - 1$ degrees of freedom. Each setting has 3,000 draws of 4,096 rows, and all 17 entries
+count.
+
+| Law and blocks | below $-2$ | above 2 | above 3 | $t$ above 2 | $t$ above 3 |
+| --- | --- | --- | --- | --- | --- |
+| toy, 16 blocks | 6.4% | 1.5% | 0.10% | 3.2% | 0.45% |
+| toy, 8 blocks | 8.8% | 2.1% | 0.31% | 4.3% | 1.0% |
+| uniform, 16 blocks | 4.2% | 2.7% | 0.32% | 3.2% | 0.45% |
+| uniform, 8 blocks | 5.8% | 3.7% | 0.83% | 4.3% | 1.0% |
+
+The upper tail stayed below Student's in all four settings and the lower tail above it, and 51%
+to 53% of the entries were negative.
+
+The entries of one result are also correlated, since all are computed from the same pairs of
+rows. Take two kernels with eigenvalues $\lambda$ and $\lambda'$. Under a perfect model the
+covariance of their block estimates is the variance above with
+$\lambda_{\lvert S \rvert} \lambda'_{\lvert T \rvert}$ in place of
+$\lambda_{\lvert S \rvert} \lambda_{\lvert T \rvert}$. For proper kernels it is never negative.
+Under the uniform law it vanishes between two different order entries, but not between the
+headline and the orders it weighs. For an exact model of the toy the correlation was about 0.6
+to 0.75 between entries two orders apart, about 0.1 between neighbors, and 0.94 between the
+headline and order 1.
+
+When $Q \ne P$ the linear part dominates, the variance per block is of order $1 / r$, and the
+standard error is of order $1 / \sqrt{\text{rows}}$ whatever the block size.
+
+Blocking costs resolution at the noise floor only. One U-statistic over all rows would have a
+floor of $\sqrt{8 v} / \text{rows}$, lower by the factor $\sqrt B$, but it costs
+$\text{rows}^2$ kernel evaluations and gives no replicates for a standard error.
+
+**Why the blocks are shared.** In the difference of two models' estimates on block $b$ the
+reference's own term cancels exactly. Write $w_1(x)$ and $w_2(x)$ for the mean of $\kappa(x, Y)$
+over a row $Y$ of the first and of the second model. Given the reference block, the rest of the
+difference has mean $-\tfrac{2}{r} \sum_i \bigl( w_1(x_i) - w_2(x_i) \bigr)$ plus a constant. The
+variance of that mean over reference blocks vanishes as $w_1$ approaches $w_2$. This is the
+device of common random numbers: both models meet the same draws, so the draws' noise is not
+counted twice.
+
+**Why the kernel must be fixed beforehand.** The property needs a kernel that does not depend
+on the scored rows. `tests/test_evaluation.py` (`TestBatteryIndependence`) measures the violation
+under identical uniform laws. It picks, among six order kernels, the one on which a baseline
+scores best. Picked on the scored rows, that kernel shifts the gap to a second model by about
+0.7 of its standard error (the test asserts more than 0.5). Picked on a disjoint split, it
+leaves the gap at zero within noise.
+
+### M6. The analytic uniform model
+
+For the uniform distribution no sample is needed. Every non-constant parity averages to zero
+under $U$, so by the spectrum of M2 the mean of $\kappa(x, Y)$ over a uniform $Y$ is $\lambda_0$
+for every $x$, and
+
+$$
+\mathrm{MMD}^2_\kappa(P, U) = \mathbb E \kappa(X, X') - \lambda_0 .
+$$
+
+The block estimate is the within-block average of the reference alone minus $\lambda_0$. It is
+exactly unbiased when the reference rows are independent draws and the kernel was fixed
+beforehand. It has no cross term, and its variance at $P = U$ is $2 v / (r (r - 1))$. For an
+order kernel $\lambda_0 = 0$, and the estimate is the average of $R_k$ over the distinct pairs
+of a block: an unbiased estimate of the Fourier weight.
+
+### M7. Histograms, exact counting and cost
+
+One matrix product per pair of blocks serves the whole battery. The *Gram matrix* of two blocks,
+the matrix of inner products of their rows, holds $n - 2 d$ for every pair of rows of hard
+spins, so the distances $d$ are exact integers. Their histogram over $d = 0, \dots, n$ is a
+sufficient statistic: under a profile $f$, each of the three averages of M5 is the dot product
+of $f$ with a normalized histogram. The diagonal of a within-sample average is removed by
+subtracting $r$ from the count at distance 0. A table of $K$ profiles costs one
+$K \times (n + 1)$ matrix-vector product per histogram.
+
+**Exact counting.** Gram entries reach $n$ and histogram counts reach $r^2$, and both are held
+in the samples' floating dtype. They are exact while they stay within the largest integer that
+the dtype represents without gaps:
+
+| Dtype | Largest exact integer | Largest `block_size` |
+| --- | --- | --- |
+| `float32` | $2^{24}$ = 16,777,216 | 4,096 |
+| `float64` | $2^{53}$ | 94,906,265 |
+
+Past the limit a count would round silently: $4097^2$ is odd and above $2^{24}$, so a `float32`
+block of 4,097 identical rows would count one pair too few. The code raises instead.
+
+**Cost.** Scoring one model takes time of order $\text{rows} \cdot r \cdot n$ for the Gram
+matrices plus $B n^2$ for the table products. Memory holds one $r \times r$ Gram matrix (128 MiB
+at $r = 4096$ in `float64`), the $(n + 1)^2$ table (176 MiB at $n = 4800$) and the histograms.
+The reference's own histograms are computed once per evaluator.
+
+### M8. The profile tables
+
+**Recurrence.** Multiplying $K_k$ by $K_1(d) = n - 2 d = \sum_i x_i y_i$ multiplies every parity
+of order $k$ by every single spin. The product is a parity of order $k + 1$ when the spin is new
+and of order $k - 1$ when it is not. Each set of size $k + 1$ arises $k + 1$ times and each set
+of size $k - 1$ arises $n - k + 1$ times, so
+$(n - 2 d) K_k = (k + 1) K_{k+1} + (n - k + 1) K_{k-1}$. In normalized form,
+
+$$
+R_0 = 1, \qquad R_1(d) = \frac{n - 2 d}{n}, \qquad R_{k+1}(d) = \frac{(n - 2 d) R_k(d) - k R_{k-1}(d)}{n - k}.
+$$
+
+The normalized rows stay in $[-1, 1]$, whereas $K_k$ itself exceeds the range of `float64` once
+$\binom{n}{k}$ does.
+
+**Reflection.** Let $\Omega$ be the set of all $n$ spins. The complement of $S$ has the parity
+$\chi_{\Omega \setminus S} = \chi_\Omega \chi_S$, and $\chi_\Omega(x) \chi_\Omega(y) = (-1)^d$.
+Therefore
+
+$$
+R_{n-k}(d) = (-1)^d R_k(d).
+$$
+
+`kernel_profiles` runs the recurrence for $k \le \lfloor n / 2 \rfloor$ only and fills the rows
+above by this identity, which is exact in floating point. The recurrence itself is unusable past
+the middle, where it divides by $n - k \lt k$ and amplifies rounding errors: run to the end at
+$n = 100$, it returns $7 \times 10^{10}$ for $R_{100}(1) = -1$.
+
+**Accuracy.** The largest error of any table entry against exact rational arithmetic, measured
+for this page, is:
+
+| `dim` | 48 | 200 | 784 | 4800 |
+| --- | --- | --- | --- | --- |
+| `float64` | $3 \times 10^{-16}$ | $4 \times 10^{-16}$ | $1 \times 10^{-15}$ | $1 \times 10^{-14}$ |
+| `float32` | $2 \times 10^{-7}$ | $5 \times 10^{-7}$ | $6 \times 10^{-7}$ | $2 \times 10^{-5}$ |
+
+A block estimate combines three normalized histograms with weights 1, 1 and $-2$, so an entry
+error of at most $\delta$ changes a score by at most $4 \delta$. `tests/test_kernels.py` pins
+the `float64` tables within $2 \times 10^{-13}$ of the exact values up to `dim = 200` and
+checks single entries at `dim = 4800`. `uniform_kernel_mean` forms the binomial law in
+logarithms, so it stays finite at any dimension.
+
+### M9. The calibration rule
+
+`calibrate(train, val, ratio, eps, test_blocks)` computes, for every order $k$:
+
+1. **The data's Fourier weight** $f_k$ and its standard error $s_k$ (the fields
+   `fourier_weight` and `se`): the mean and standard error, over the pooled blocks of `train`
+   and `val`, of their block estimates against the uniform model (M6).
+2. **The noise floor** $\nu_k$ (the field `noise`): the standard deviation over blocks of the
+   first `len(val)` rows of `train` scored against `val`, divided by $\sqrt{B_{\text{test}}}$
+   with $B_{\text{test}}$ = `test_blocks`. Both samples follow the data's law, so this is the
+   standard error a perfect model's score would have against a reference of $B_{\text{test}}$
+   blocks.
+3. **The gate.** Order $k$ is *measurable* when it passes two tests. The *resolution test*,
+   $f_k - 3 s_k \gt 0$, asks that the data's Fourier weight be distinguishable from zero. The
+   *ratio test*, $\nu_k \gt 0$ and $f_k \ge \text{ratio} \cdot \nu_k$, asks that a model without
+   order-$k$ structure, which scores about $f_k$, stand `ratio` noise floors above a perfect
+   one.
+4. **The weights.** With $m$ measurable orders, $\alpha_k = (1 - \text{eps}) / m$ on them and
+   $\alpha_k = \text{eps} / (n - m)$ on the others. When $m = 0$ or $m = n$ the weights are flat,
+   $\alpha_k = 1 / n$; the case $m = 0$ also raises a `RuntimeWarning`, because flat weights
+   are then a default and not a finding.
+
+The weights sum to 1. Every weight is positive, so the calibrated kernel is strictly proper
+(M4). The unmeasurable orders can move a block's headline by at most $4 \cdot \text{eps}$, since
+their weights sum to `eps` and every order entry of a block lies in $[-4, 4]$. Neither test
+implies the other. Over 200 draws of the toy at the default `ratio`, the resolution test passed
+orders 1 to 6 always and order 8 mostly, and the ratio test then removed orders 5 and 8. With
+`ratio` near zero only the resolution test acts, and it still rejected about half of the 16
+orders.
+
+Rationale. An order whose Fourier weight cannot be told from the noise floor adds only noise to
+a headline, and equal weights on the others make the headline the plain average of their mean
+squared errors. The rule reads the calibration samples and the block counts only (M5 explains
+why), so every model then meets one kernel on the same blocks.
+
+### M10. The loss at real distances
+
+For soft spins the losses replace the Hamming distance by the real number
+$d(x, y) = (n - \langle x, y \rangle) / 2$, which lies in $[0, n]$ and equals the Hamming
+distance at hard spins. Every profile is evaluated at $d$ by a smooth function $F_k$:
+
+- the Gaussian kernel by $e^{-d / \sqrt n}$;
+- the order-$k$ kernel by the polynomial $R_k(d)$ of the recurrence in M8 for
+  $k \le \lfloor n / 2 \rfloor$;
+- the order-$k$ kernel by $\cos(\pi d) R_{n-k}(d)$ for $k \gt \lfloor n / 2 \rfloor$. The factor
+  $\cos(\pi d)$, the *twist*, equals $(-1)^d$ at integers, so this is the reflection of M8.
+
+At hard spins every $F_k$ returns the table value, and the loss is the estimate of M5 with its
+unbiasedness. Between hard spins it is a smooth extension, and whether it is still a squared MMD
+of the soft points depends on the entry. In terms of the inner product $t = \langle x, y \rangle$,
+
+$$
+e^{-d / \sqrt n} = e^{-\sqrt n / 2} e^{t / (2 \sqrt n)}, \qquad R_1 = \frac{t}{n}, \qquad R_2 = \frac{t^2 - n}{n (n - 1)}, \qquad R_3 = \frac{t^3 - (3 n - 2) t}{n (n - 1) (n - 2)}.
+$$
+
+The first two are positive-definite kernels on $\mathbb R^n$. So is $t^2$, and the constant in $R_2$
+cancels in the three terms of an MMD. Hence the Gaussian entry is a squared MMD of the soft points
+as well. So are the order-1 entry for `dim >= 2` and the order-2 entry for `dim >= 4`, the
+dimensions from which these rows are the polynomials above and not twisted rows. From order 3 on the
+entries are not: $R_3$ subtracts a multiple of the kernel $t$. For `dim >= 6`, two point masses at
+$x$ and $-x$ have the order-3 value $4 R_3$ taken at $t = \lVert x \rVert^2$, which is negative
+whenever $\lVert x \rVert^4 \lt 3 n - 2$. An alpha headline with weight on such orders shares the
+defect, and `calibrate` gives every order a positive weight. Rounding with `straight_through_spins`
+keeps the loss at hard spins, where every entry is a kernel score.
+
+The twisted rows are not the polynomials $R_k$ of high degree, which agree with them at integers
+only. On grids of 200 points per unit distance, every $F_k$ stayed within $[-1, 1]$ on
+$[0, n]$, at every dimension from 1 to 30 and at 48, 49, 100, 101 and 200.
+
+### M11. `KravchukSums`: the backward pass is exact
+
+`KravchukSums.apply(d, dim)` returns $S_i = \sum_e F_i(d_e)$ for $i = 0, \dots, n$, where $e$
+runs over the last axis of `d` and $F_0 = R_0 = 1$. Autograd through the recurrence would keep
+every row alive for the backward pass: of the order of $n$ tensors of the size of `d`. The
+function instead saves only `d` and re-runs the recurrence in the backward pass, carrying
+derivatives. A backward pass must return the *vector-Jacobian product*: the gradient of a
+downstream loss $L$ with respect to the inputs, given its gradient with respect to the outputs.
+The claim is that this hand-written backward pass returns that product for the function the
+forward pass evaluates. The claim concerns real-valued functions; in floating point both passes
+round.
+
+**What the code computes.** The two static methods of `KravchukSums` in
+`dwave/plugins/torch/kernels.py` are restated here, with $h = \lfloor n / 2 \rfloor$. The proof
+is about this restatement, and the snippet after it ties the restatement to the shipped code.
+
+- *Twist.* For each distance $d$, with $\ell$ the integer nearest to $d$, the code computes
+  $\tau = (-1)^\ell \cos(\pi (d - \ell))$ and $\tau_1 = -\pi (-1)^\ell \sin(\pi (d - \ell))$.
+- *Forward.* For each distance $d$: $R_0 = 1$; if $h \ge 1$, $R_1 = (n - 2 d) / n$ and
+  $R_{k+1} = ((n - 2 d) R_k - k R_{k-1}) / (n - k)$ for $k = 1, \dots, h - 1$. These are the
+  *swept* rows. The outputs are $S_k = \sum_e R_k(d_e)$ for $k = 0, \dots, h$, and the
+  *reflected* rows $S_{n-k} = \sum_e \tau(d_e) R_k(d_e)$ for every $k \le h$ with $n - k \gt h$.
+- *Backward.* Given $g_i = \partial L / \partial S_i$, recompute the swept rows from the saved
+  `d` together with a second sequence: $D_0 = 0$; if $h \ge 1$, $D_1 = -2 / n$ and
+  $D_{k+1} = ((n - 2 d) D_k - 2 R_k - k D_{k-1}) / (n - k)$ for $k = 1, \dots, h - 1$. Return,
+  for each distance, the sum over $k = 0, \dots, h$ of $g_k D_k$, plus
+  $g_{n-k} (\tau D_k + \tau_1 R_k)$ whenever $n - k \gt h$.
+
+**Proof.**
+
+1. *The swept rows are differentiable.* By induction on the recurrence, $R_k$ is a polynomial of
+   degree $k$ in $d$.
+2. *Every output is written once.* The reflected indices $n - k$ belong to
+   $k = 0, \dots, n - h - 1$, and $n - h - 1 \le h$, so they are exactly $h + 1, \dots, n$, each
+   once. For even $n$ the middle row $h$ is its own partner and is not reflected. With
+   $F_i = R_i$ for $i \le h$ and $F_i = \tau R_{n-i}$ for $i \gt h$, the forward pass therefore
+   evaluates $S_i = \sum_e F_i(d_e)$ for every $i$, each exactly once.
+3. *The twist is the cosine.* Since $\cos(\pi \ell) = (-1)^\ell$ and $\sin(\pi \ell) = 0$ for
+   every integer $\ell$, the angle-addition formulas give $\tau = \cos(\pi d)$ and
+   $\tau_1 = -\pi \sin(\pi d) = \tau'$ at every real $d$. This holds whichever integer is taken,
+   so ties at half-integers do not matter. Taking the nearest integer only improves the
+   arithmetic: at an integer $d$ the difference $d - \ell$ is exactly zero, so $\tau = \pm 1$
+   and $\tau_1 = 0$ exactly, in every dtype.
+4. *The product to return.* $S_i$ depends on $d_e$ through the single term $F_i(d_e)$, so the
+   vector-Jacobian product is $\partial L / \partial d_e = \sum_{i=0}^{n} g_i F_i'(d_e)$. Leading
+   batch axes of `d` ride along: $g_i$ then has those axes, and the identity holds for each
+   batch element.
+5. *The second sequence is the derivative.* $D_0 = 0 = R_0'$ and, when $h \ge 1$,
+   $D_1 = -2 / n = R_1'$. If $D_{k-1} = R_{k-1}'$ and $D_k = R_k'$, then differentiating the
+   recurrence of $R_{k+1}$ with the product rule gives the recurrence of $D_{k+1}$, so
+   $D_{k+1} = R_{k+1}'$.
+6. *Assembly.* By steps 3 and 5 the backward pass returns $g_k R_k'(d_e)$ for every swept row
+   and $g_{n-k} (\tau R_k' + \tau' R_k)(d_e)$ for every reflected row. The latter is
+   $g_{n-k} F_{n-k}'(d_e)$ by the product rule. By step 2 these terms cover every index
+   $0, \dots, n$ exactly once, so their sum is the product of step 4. $\square$
+
+The integer `dim` receives no gradient. The snippet ties the restatement to the shipped code,
+for both parities of $n$ and for the edge cases $n = 1, 2, 3$. It compares the backward pass
+with autograd through the forward restatement, written out in plain operations, and with a
+central finite difference along a random direction. Its last lines check step 3 at integer
+distances in `float32`:
+
+```python
+import math
+
+
+def unrolled(d, n):
+    """The forward restatement of M11 in plain differentiable operations."""
+    half = n // 2
+    rows = [torch.ones_like(d)]
+    if half >= 1:
+        rows.append((n - 2 * d) / n)
+    for k in range(1, half):
+        rows.append(((n - 2 * d) * rows[k] - k * rows[k - 1]) / (n - k))
+    twist = torch.cos(math.pi * d)
+    sums = [None] * (n + 1)
+    for j, row in enumerate(rows):
+        sums[j] = row.sum(-1)
+        if n - j > half:
+            sums[n - j] = (twist * row).sum(-1)
+    return torch.stack(sums)
+
+
+for n in (1, 2, 3, 8, 9, 24, 25):
+    d = torch.rand(40, dtype=torch.float64) * n
+    g = torch.randn(n + 1, dtype=torch.float64)                  # an arbitrary upstream gradient
+    hand, plain = d.clone().requires_grad_(), d.clone().requires_grad_()
+    (KravchukSums.apply(hand, n) @ g).backward()                 # the hand-written backward pass
+    (unrolled(plain, n) @ g).backward()                          # autograd through the same rows
+    assert torch.allclose(hand.grad, plain.grad, rtol=1e-9, atol=1e-11)
+    step = 1e-6 * torch.randn_like(d)                            # a central finite difference
+    with torch.no_grad():
+        change = (KravchukSums.apply(d + step, n) - KravchukSums.apply(d - step, n)) @ g / 2
+    assert abs(float(change - hand.grad @ step)) <= 1e-6 * float(hand.grad.norm() * step.norm())
+
+d = torch.tensor([4704.0, 17.0, 0.0, 4800.0], requires_grad=True)    # float32 integer distances
+row_n = KravchukSums.apply(d, 4800)[4800]                        # row n is the twist alone
+row_n.backward()
+assert row_n.item() == 2.0                                       # tau = +1, -1, +1, +1 exactly
+assert torch.equal(d.grad, torch.zeros(4))                       # and its derivative is zero
+```
+
+In a one-off measurement on a GPU at `dim = 784` with 200,000 distances, the backward pass
+peaked at 18 tensors of the size of `d`, against about 1,200 for autograd through `unrolled`.
+Both passes take time proportional to the number of distances times $n$.
+
+### M12. The leave-one-out gradient
+
+Let $s_1, \dots, s_M$ be independent samples of an Ising model
+$p_\theta(s) \propto e^{-H_\theta(s)}$ with energy $H_\theta(s) = \langle \theta, T(s) \rangle$,
+where $\theta$ collects the biases and $T(s)$ the spins and their products along the edges. Let
+$\Phi$ be a statistic that is symmetric in the samples, such as `SquaredMMD`. Since
+$\nabla_\theta \log p_\theta(s) = \mathbb E[T] - T(s)$,
+
+$$
+\nabla_\theta \mathbb E[\Phi] = \sum_{i} \mathbb E\bigl[ \Phi \, \nabla_\theta \log p_\theta(s_i) \bigr] = - \sum_{i} \operatorname{Cov}\bigl( \Phi, T(s_i) \bigr).
+$$
+
+This is a *score-function* gradient: it differentiates the sampling distribution, not the
+samples. `expectation` estimates it with *leave-one-out* values. Write $\Phi_{-i}$ for the
+statistic of all samples but $s_i$, and $\bar\Phi_{-}$ for the mean of these $M$ values. The
+attached gradient is
+
+$$
+\hat g = - \sum_{i} w_i T(s_i), \qquad w_i = (\Phi - \Phi_{-i}) - \frac{1}{M} \sum_{j} (\Phi - \Phi_{-j}) = \bar\Phi_{-} - \Phi_{-i} .
+$$
+
+**Property.** $\hat g$ is unbiased for the gradient of the expected statistic of $M - 1$
+samples. A U-statistic has the same expectation at every sample size, so for it $\hat g$ is
+unbiased for $\nabla_\theta \mathbb E[\Phi]$ itself. The reason: $\Phi_{-i}$ does not involve
+$s_i$, so $\mathbb E[\Phi_{-i} T(s_i)] = \mathbb E[\Phi_{-}] \, \mathbb E[T]$, where
+$\mathbb E[\Phi_{-}]$ is the expected statistic of $M - 1$ samples. For $j \ne i$,
+$\mathbb E[\Phi_{-j} T(s_i)] = \mathbb E[\Phi_{-}] \, \mathbb E[T] + \gamma$. Here $\gamma$ is the
+covariance of a statistic of $M - 1$ samples with $T$ of one of them, the same for every pair
+by symmetry. Summing,
+$\mathbb E[\hat g] = \sum_i \mathbb E[(\Phi_{-i} - \bar\Phi_{-}) T(s_i)] = -(M - 1) \gamma$, which
+is the display above for $M - 1$ samples. The weights sum to zero. That removes the intractable
+$\mathbb E[T]$, which is minus the gradient of the log normalizing constant.
+
+`SquaredMMD` is the estimate of M5 with unequal sample sizes: $M$ samples against a reference
+$z_1, \dots, z_R$. Each entry is a U-statistic of degree 2 in the samples, so the property
+applies to every profile. Its leave-one-out values are closed form. With $a_i$ the mean of
+$\kappa(s_i, s_j)$ over $j \ne i$, $b_i$ the mean of $\kappa(s_i, z_r)$ over $r$, and $c_z$ the
+mean of $\kappa(z_r, z_{r'})$ over $r \ne r'$,
+
+$$
+\Phi = \frac{1}{M} \sum_{i} a_i - \frac{2}{M} \sum_{i} b_i + c_z, \qquad \Phi_{-i} = \frac{\sum_j a_j - 2 a_i}{M - 2} - \frac{2 \bigl( \sum_j b_j - b_i \bigr)}{M - 1} + c_z ,
+$$
+
+which needs $M \ge 3$. The row means $a_i$ and $b_i$ come from sweeps of `KravchukSums` over
+the Gram matrices. All $M$ leave-one-out values therefore cost one more evaluation of the row
+means, not one evaluation of the statistic per sample. `tests/test_ising.py` (`TestExpectation`)
+verifies the unbiasedness exactly, by enumerating every set of samples of a three-spin model.
 
 ## Limitations
 
-- **IID rows and independent samples are preconditions.** Dependent rows invalidate the standard
-  errors; shuffling removes the blocking bias, not the dependence. A structured storage order of
-  independent rows is cured by one permutation kept for every call.
-- **No two-sample score detects memorization.** Gate for novelty first.
-- **A split's shape, whole blocks.** Every scored sample must have its split's shape, and every
-  split's row count must be a multiple of the block size giving at least eight blocks.
-- **The calibrated headline counts only what the test split can measure, equally**, so on
-  means-dominated data it is carried by the few low orders and resolves less among good fits
-  than the Gaussian kernel or flat weights; the per-order rows keep that resolution. The
-  normalized headline is a ratio of two estimates: not
-  unbiased, above 1 for added structure, and meaningless as the data approach uniform.
-  Forgiveness is per order, never within an order — a coefficient the model omitted and one it
-  introduced, of equal size, cost the same — and an isotropic kernel dilutes a few large
-  coefficients over their whole band, so sparse structure at a high order is invisible whatever
-  the weights.
-- **The loss's memory grows with the block.** `compute_loss` holds $O(m \cdot \texttt{block\_size})$ Gram
-  entries (all $\approx 2m^2$ for a single block) in the batch's dtype; a batch of a few thousand
-  rows wants a block of a few hundred. At soft spins the loss is a smooth surrogate; the
-  estimator's guarantees are statements about hard spins.
-- **Estimates are unbiased, hence sometimes negative.** Nothing is clipped; read a negative
-  estimate with its standard error.
-- **Deep central orders at large $n$ are noise, and past a crossover not attributable.** Mind the
-  $(n + 1)^2$-float table at large $n$.
-- **Nothing is cast or moved.** Every tensor you pass must share the splits' dtype and device;
-  a mismatch is a torch error, never a silent conversion. A float32 evaluator carries about
-  $10^{-6}$ of absolute rounding per score — use float64 for evaluation-grade numbers.
-- **Exactness is bounded by your dtype's mantissa.** Grams and histogram counts are exact
-  integers only while $n$ and `block_size`$^2$ stay below $2^{24}$ in float32 (the estimator
-  raises past it) or $2^{53}$ in float64, which never binds. On CUDA, float32 matmul with
-  TensorFloat-32 enabled (`torch.backends.cuda.matmul.allow_tf32`, off by default) rounds the
-  Gram's $\pm 1$ sums past $n \approx 2000$; keep it off, or use float64.
+**Assumptions the caller must meet.** Nothing checks them, and each violation moves every entry
+by a known amount. Write $c = f(0) - \mathbb E \kappa(Z, Z')$ for two independent rows $Z, Z'$
+of the law in question; it is about 0.8 to 1 for the toy's kernels.
+
+- **Independent rows.** A model whose rows each repeat the previous row with probability $u$, as
+  in an unthinned Markov chain, gains about $2 u c / ((1 - u) r)$, with $c$ taken under the
+  model's law. At $u = 0.5$ and $r = 256$ that is about 0.007: roughly 7 to 35 standard errors
+  of an exact model at the toy's headline and orders 1 to 4.
+- **Unstructured storage order.** Rows sorted by a label, or grouped by the hardware run that
+  produced them, turn the blocks into different laws. Sorting an exact model's rows by one spin
+  raised its headline by more than a hundred of those standard errors. Permute such a sample
+  once, and keep that order.
+- **A model sample independent of the reference.** A row-aligned copy of the reference scores
+  $-2 c / r$, not 0, with $c$ taken under the data's law.
+- **A Boltzmann sampler, for the score-function gradient.** `expectation` is unbiased for
+  independent samples of the law $e^{-H_\theta}$. A sampler at another inverse temperature,
+  which draws from $e^{-\beta H_\theta}$, returns the gradient divided by $\beta$. An annealer's
+  samples are neither exactly of this form nor at $\beta = 1$ ([reference 5](#references)).
+
+**What a score cannot show.**
+
+- **Equality.** A score at the noise floor shows that no mismatch is visible at this sample
+  size. Structure below the floor, where the high orders of the example lie, is invisible to the
+  per-order entries and adds nothing reliable to a headline.
+- **Which moments are wrong.** The order-$k$ entry divides the mismatch energy by
+  $\binom{n}{k}$, so one badly wrong pair correlation among thousands barely moves it. Moments
+  are raw, not cumulants: an error in the means propagates to every order.
+- **Every order at once.** What the Gaussian headline responds to depends on the dimension
+  ([Which orders a kernel sees](#which-orders-a-kernel-sees)), and a calibrated headline follows
+  the orders named in `shares`. Report per-order entries beside any headline. Headlines under
+  different kernels, dimensions or calibrations are not comparable.
+- **Novelty.** A model that replays $N$ memorized rows of the data's law has an expected score
+  of $c / N$, with $c$ taken under the data's law. That is below one standard error of the toy
+  once $N$ reaches a few thousand. A kernel
+  score against held-out data cannot detect memorization of the training set.
+- **A distance between soft spins.** Away from hard spins, the loss entries beyond order 2 are
+  smooth interpolations that can be negative in the population
+  ([M10](#m10-the-loss-at-real-distances)). Only their values at hard spins are kernel scores.
+
+**Statistical and numerical limits.**
+
+- **Standard errors are rough.** They rest on as few as 7 degrees of freedom, and near a match
+  the ratio `scores / se` is skewed and its entries are correlated
+  ([M5](#m5-the-blocked-estimator)). Nothing corrects for reading `dim + 1` entries at once.
+- **A calibration is an estimate.** Orders that barely pass or fail a test change sides between
+  draws of the calibration samples, so two calibrations give two kernels. With no measurable order
+  the weights are flat and a warning says so.
+- **Memory grows with the square of the dimension and of the block**
+  ([M7](#m7-histograms-exact-counting-and-cost)). The table is built per evaluator, and
+  `calibrate` builds two more evaluators for its samples.
+- **Single precision is exact in its counts, not in its tables.** `float32` tables carry the
+  errors of [M8](#m8-the-profile-tables). In checks at 16, 48 and 200 spins the `float32` and
+  `float64` scores of the same samples differed by about $10^{-8}$.
 
 ## References
 
-- Bounliphone, W., Belilovsky, E., Blaschko, M. B., Antonoglou, I. & Gretton, A. (2016). A test
-  of relative similarity for model selection in generative models. *ICLR*.
-  <https://arxiv.org/abs/1511.04581> — paired comparison of two models against one reference.
-- Delsarte, P. (1973). An algebraic approach to the association schemes of coding theory.
-  *Philips Research Reports Supplements* 10 — Kravchuk polynomials as the eigenfunctions of the
-  Hamming scheme.
-- Gneiting, T. & Raftery, A. E. (2007). Strictly proper scoring rules, prediction, and
-  estimation. *JASA* 102, 359–378. <https://doi.org/10.1198/016214506000001437> — proper and
-  strictly proper scores.
-- Gretton, A., Borgwardt, K. M., Rasch, M. J., Schölkopf, B. & Smola, A. (2012). A kernel
-  two-sample test. *JMLR* 13, 723–773. <https://jmlr.org/papers/v13/gretton12a.html> — the MMD
-  and its unbiased estimator.
-- Hoeffding, W. (1948). A class of statistics with asymptotically normal distribution. *Annals
-  of Mathematical Statistics* 19, 293–325. <https://doi.org/10.1214/aoms/1177730196> —
-  U-statistics.
-- Hoeffding, W. (1963). Probability inequalities for sums of bounded random variables. *JASA*
-  58, 13–30. <https://doi.org/10.1080/01621459.1963.10500830> — concentration of the Hamming
-  distance.
-- Kondor, R. I. & Lafferty, J. (2002). Diffusion kernels on graphs and other discrete input
-  spaces. *ICML*. <https://dl.acm.org/doi/10.5555/645531.655996> — the hypercube heat kernel
-  and its Walsh spectrum.
-- MacWilliams, F. J. & Sloane, N. J. A. (1977). *The Theory of Error-Correcting Codes*.
-  North-Holland — Kravchuk polynomials and the Hamming scheme.
-- O'Donnell, R. (2014). *Analysis of Boolean Functions*. Cambridge University Press.
-  <https://arxiv.org/abs/2105.10386> — Walsh–Fourier analysis on the hypercube; Fourier weight
-  at a degree.
-- Ramdas, A., Reddi, S. J., Póczos, B., Singh, A. & Wasserman, L. (2015). On the decreasing
-  power of kernel and distance based nonparametric hypothesis tests in high dimensions. *AAAI*.
-  <https://arxiv.org/abs/1406.2083> — bandwidth must track the dimension.
-- Sriperumbudur, B. K., Gretton, A., Fukumizu, K., Schölkopf, B. & Lanckriet, G. R. G. (2010).
-  Hilbert space embeddings and metrics on probability measures. *JMLR* 11, 1517–1561.
-  <https://jmlr.org/papers/v11/sriperumbudur10a.html> — characteristic kernels.
-- Zaremba, W., Gretton, A. & Blaschko, M. (2013). B-test: a non-parametric, low variance kernel
-  two-sample test. *NeurIPS*. <https://arxiv.org/abs/1307.1954> — blocked MMD estimates and
-  their spread.
+1. Arthur Gretton, Karsten M. Borgwardt, Malte J. Rasch, Bernhard Schölkopf and Alexander Smola
+   (2012). A Kernel Two-Sample Test. *Journal of Machine Learning Research* 13(25):723-773.
+   <https://jmlr.org/papers/v13/gretton12a.html>. Used for the squared maximum mean discrepancy
+   and its unbiased estimate from two samples, a sum of two U-statistics and a sample average
+   (M3, M5).
+2. Ryan O'Donnell (2014). *Analysis of Boolean Functions*. Cambridge University Press.
+   <https://doi.org/10.1017/CBO9781139814782>; free author edition arXiv:2105.10386 (2021). Used
+   for Definition 1.19 of the arXiv edition: the Fourier weight of a function at degree $k$,
+   the sum of its squared Fourier coefficients of that degree (M1).
+3. Wassily Hoeffding (1963). Probability Inequalities for Sums of Bounded Random Variables.
+   *Journal of the American Statistical Association* 58(301):13-30.
+   <https://doi.org/10.1080/01621459.1963.10500830>. Used for the tail bound on the Hamming
+   distance behind the bandwidth (M4).
+4. Risi Imre Kondor and John Lafferty (2002). Diffusion Kernels on Graphs and Other Discrete
+   Input Spaces. *Proceedings of the Nineteenth International Conference on Machine Learning
+   (ICML 2002)*, pp. 315-322. Morgan Kaufmann. Its section 4.4 gives the diffusion kernel on the
+   hypercube in closed form: a constant between 0 and 1, the hyperbolic tangent of the diffusion
+   parameter, raised to the power of the Hamming distance. The Gaussian kernel of this page
+   belongs to that family of kernels geometric in the distance, with the constant
+   $e^{-1 / \sigma}$ (M4). Its spectrum and the eigenvalue ratio $\rho$ are derived in M4 and are
+   not taken from the paper.
+5. Jack Raymond, Sheir Yarkoni and Evgeny Andriyash (2016). Global Warming: Temperature
+   Estimation in Annealers. *Frontiers in ICT* 3:23. <https://doi.org/10.3389/fict.2016.00023>.
+   Used for the estimation of the inverse temperature of an annealer's samples (Limitations).
 
-## Files
+## Code and tests
 
-- `dwave/plugins/torch/kernels.py`: `kernel_profiles(n)`, `uniform_kernel_mean`, the binomial
-  and Kravchuk helpers, `KravchukSums`, the autograd function derived above, and
-  `kernel_means`, the per-profile means at real distances behind every loss.
-- `dwave/plugins/torch/evaluation/estimator.py`: `validate_spin_matrix`, `UNIFORM`, the block
-  histograms, `BlockedScores`, and `blocked_scores`.
-- `dwave/plugins/torch/evaluation/evaluator.py`: `Evaluator`: the three splits as passed,
-  `compute_loss`, `score`, `uniform_score`, `blocked`, `alpha`, and `calibrate`, with its
-  `Calibration` record.
-- `dwave/plugins/torch/evaluation/visualize.py`: `plot_fourier_weights(evaluator, results,
-  split)` and `plot_kernel_spectra`; Okabe-Ito colors doubled by line style, symmetric-log axes,
-  headless-safe object-interface matplotlib (an optional dependency).
-- `dwave/plugins/torch/nn/functional.py` and `dwave/plugins/torch/nn/modules/`: the same loss as
-  `maximum_mean_discrepancy_loss` and `MaximumMeanDiscrepancyLoss`, and as the `SquaredMMD`
-  statistic of the `Ising` layer, whose leave-one-out values the score-function gradient
-  estimator of `expectation` uses.
-- `examples/evaluation.py`: renders the three figures of this document into `docs/media/` from
-  samples of a Boltzmann machine and four candidates, and prints one calibration and one
-  `compute_loss` call.
-- `tests/test_kernels.py`: the ladder's exact identities in rational arithmetic
-  (`TestProfiles`, `TestExactTables`), the spectra against exact enumeration (`TestSpectra`),
-  and the differentiable sums against the tables, finite differences and autograd through the
-  unrolled recurrence (`TestKravchukSums`). `tests/test_evaluation.py`: the uniform arm and the
-  alpha row against exact enumeration (`TestUniformArm`), the histogram estimator against its
-  per-entry reference and the closed-form block variances (`TestEstimator`), the evaluator
-  against `blocked_scores` (`TestEvaluator`), the calibration rule (`TestCalibrate`), the loss
-  against the estimator and its gradients (`TestLoss`), the selection-bias measurement
-  (`TestBatteryIndependence`), the dtype and device contract, and the plots (`TestVisualize`).
+| Code | Contents | Tests |
+| --- | --- | --- |
+| `dwave/plugins/torch/kernels.py` | `kernel_profiles`, `uniform_kernel_mean`, `kernel_means`, `KravchukSums` | `tests/test_kernels.py`: tables against exact integers and rationals, spectra by enumeration, the backward pass against finite differences and unrolled autograd |
+| `dwave/plugins/torch/evaluation/estimator.py` | `blocked_scores`, `BlockedScores`, `UNIFORM`, `Uniform`, `validate_spin_matrix` | `tests/test_evaluation.py`: the histogram estimator against a per-pair reference, closed-form block variances, the counting guard |
+| `dwave/plugins/torch/evaluation/evaluator.py` | `Evaluator`, `Calibration` | `tests/test_evaluation.py`: the evaluator against `blocked_scores`, casts and devices, the calibration rule recomputed by hand, kernel selection |
+| `dwave/plugins/torch/evaluation/visualize.py` | `plot_fourier_weights`, `plot_kernel_spectra` | `tests/test_evaluation.py` (`TestVisualize`) |
+| `dwave/plugins/torch/nn/functional.py` | `maximum_mean_discrepancy_loss`, `straight_through_spins`, `expectation`, `leave_one_out` | `tests/test_functional.py`, `tests/test_ising.py` |
+| `dwave/plugins/torch/nn/modules/loss.py`, `statistics.py`, `ising.py` | `MaximumMeanDiscrepancyLoss`, `SquaredMMD`, `Ising` | `tests/test_loss.py`, `tests/test_ising.py` |
+| `examples/evaluation.py` | The README's example, then the worked example of this page; it writes the figures of both to `docs/media/` | run as shown above |
+
+Run the tests from the repository root:
+
+```sh
+python -m unittest tests.test_kernels tests.test_evaluation tests.test_functional \
+    tests.test_loss tests.test_ising
+```
+
+`tests/test_documentation.py` executes the code blocks of this page, in order and in one
+namespace.
+
+Some numbers on this page are pinned by no test and come from one-off checks made when the
+page was written. They are the simulated frequencies and correlations of M5, the draws behind
+M9 and Limitations, and the grids of M10. The memory measurement of M11, the `dim = 784` and
+`dim = 4800` columns of M8, and the comparison of `float32` with `float64` scores are of the
+same kind.

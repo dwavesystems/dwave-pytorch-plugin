@@ -14,12 +14,14 @@ features:
     ``n_visible``, ``n_hidden`` and ``connected_hidden``. All methods accept arbitrary leading
     batch dimensions.
   - |
-    ``quasi_objective`` takes complete spin configurations of data and model. For models with
-    hidden units, ``conditional_expectation`` fills in the exact conditional expectations of the
-    hidden units (or of any set of pairwise non-adjacent unknown spins), and
-    ``TorchSampler.complete`` fills in samples drawn conditioned on the data by any sampler (for
-    example ``DimodSampler`` or ``BlockSampler``). Both keep the objective differentiable with
-    respect to the observations.
+    ``quasi_objective`` takes complete spin configurations of data and model or, for models
+    whose hidden units are not adjacent, observations of the visible units, whose hidden units
+    it sums out exactly (``free_energy``).
+    ``conditional_expectation`` gives the exact conditional expectations of the hidden units (or
+    of any set of pairwise non-adjacent unknown spins), and ``TorchSampler.complete`` fills in
+    samples drawn conditioned on the data by any sampler (for example ``DimodSampler`` or
+    ``BlockSampler``), for models whose hidden units are adjacent. All keep the objective
+    differentiable with respect to the observations.
   - |
     Samplers are ``torch.nn.Module`` subclasses holding the model as the submodule ``model``:
     ``sampler.to(device)``, ``state_dict()`` and friends act on model and sampler state together.
@@ -44,9 +46,11 @@ features:
     * the attributes ``nodes``, ``edges``, ``node_to_idx``, ``edge_to_idx``, ``n_nodes`` and
       ``n_edges``;
     * the non-persistent buffers ``edge_idx_i`` and ``edge_idx_j``, the endpoints of the edges;
-    * the methods ``quadratic_matrix``, the coupling matrix of per-edge biases, and ``energy`` and
-      ``effective_field``, the Ising energies and effective fields of spins under explicitly
-      given per-edge biases, for a single model or a batch of models on the graph.
+    * the methods ``quadratic_matrix``, the coupling matrix of per-edge biases, with its
+      inverse ``quadratic_from_matrix``, and ``energy`` and ``effective_field``, the Ising
+      energies and effective fields of spins under per-edge biases, for a single model or a
+      batch of models on the graph. Biases that are left out are the module's own ``linear``
+      and ``quadratic``, which a model such as the Boltzmann machine holds as parameters.
 
     ``dwave.plugins.torch.graph`` holds the graph core and
     imports nothing but PyTorch, and ``dwave.plugins.torch.utils`` holds the dimod conversions.
@@ -75,9 +79,11 @@ features:
     expectation of a sample mean or of a U-statistic of any degree, the squared MMD included, and
     for any other symmetric statistic for the gradient of its expectation over one sample fewer.
     ``leave_one_out`` evaluates a statistic on every set of all samples but one, in closed form
-    for the provided statistics and by one evaluation per sample otherwise. ``expectation`` takes
-    any graph module, so a Boltzmann machine prior is trained by the maximum mean discrepancy with
-    the same call. ``GraphIndex.statistics`` returns the sufficient statistics of spins, and
+    for the provided statistics and by one evaluation per sample otherwise.
+    ``expectation(graph, spins, statistic, *inputs, linear=None, quadratic=None)`` takes
+    any graph module and uses its own biases when none are given, so a Boltzmann machine prior
+    is trained by the maximum mean discrepancy with ``expectation(prior, samples, SquaredMMD(),
+    reference)``. ``GraphIndex.statistics`` returns the sufficient statistics of spins, and
     ``Mean(graph.statistics)`` is the layer of sufficient statistics.
   - |
     ``dwave.plugins.torch.nn.functional.gumbel_spins`` samples spins from encoder logits with the
@@ -107,10 +113,11 @@ upgrade:
     ``nodes``, ``edges``, ``hidden_nodes`` and ``visible_nodes`` are tuples.
   - |
     ``quasi_objective(s_data, s_model)`` no longer takes ``kind``, ``sampler``, ``prefactor``,
-    ``linear_range``, ``quadratic_range`` or ``sample_kwargs``: data of a model with hidden units
-    is completed beforehand with ``conditional_expectation`` (formerly ``kind="exact-disc"``) or
-    ``sampler.complete`` (formerly ``kind="sampling"``), and the sampling arguments moved to
-    ``DimodSampler``. The objective is a 0-d tensor.
+    ``linear_range``, ``quadratic_range`` or ``sample_kwargs``: observations of a model whose
+    hidden units are not adjacent are passed as they are (formerly ``kind="exact-disc"``), those
+    of any other model are completed beforehand with ``sampler.complete`` (formerly
+    ``kind="sampling"``), and the sampling arguments moved to ``DimodSampler``. The objective is
+    a 0-d tensor.
   - |
     Samplers take the model as their first argument (``model``), hold it as a submodule and are
     moved in place by ``to()``. Their configuration is exposed as plain attributes:

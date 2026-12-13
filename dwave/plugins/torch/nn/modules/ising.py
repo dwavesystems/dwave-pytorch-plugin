@@ -50,7 +50,7 @@ class Ising(GraphIndex):
     .. code-block:: python
 
         ising = Ising(nodes, edges)                          # statistic: the mean spins
-        sampler = BlockSampler(ising, schedule=[1.0] * 10)   # or DimodSampler(ising, qpu, ...)
+        sampler = BlockSampler(ising, schedule=[1.0] * 30)   # or DimodSampler(ising, qpu, ...)
 
         spins = sampler.sample_biases(linear, quadratic, num_samples=100)  # (B, M, N)
         y = ising(linear, quadratic, spins)                                # (B, N)
@@ -67,21 +67,27 @@ class Ising(GraphIndex):
     ``(*batch, D)`` values: :class:`~dwave.plugins.torch.nn.Mean` for the sample mean of a
     per-sample transform, the default with the identity transform;
     :class:`~dwave.plugins.torch.nn.SquaredMMD` for the squared maximum mean discrepancy to a
-    reference sample; or one of your own. Where a loss is placed decides what is differentiated: a
-    loss applied to the output of a ``Mean`` layer gives the gradient of the loss of the
-    expectation, a loss written as the statistic gives the gradient of the expectation of the loss.
+    reference sample; or one of your own. Where a loss is placed decides what is differentiated. A
+    loss applied to the output of a ``Mean`` layer aims at the loss of the expectation; because
+    the loss is evaluated at the mean of :math:`M` samples and not at the expectation, its
+    gradient carries a bias of order :math:`1 / M` (the gradient of a squared mean spin is, on
+    average, that of the squared expectation times :math:`1 - 2 / M`). A loss written as the
+    statistic gives an unbiased gradient of the expectation of the loss, which is another
+    quantity.
 
     The gradient estimator assumes that the spins are Boltzmann distributed at unit inverse
-    temperature under the given biases. In practice, when sampling using a quantum annealer,
-    samples are not guaranteed to be Boltzmann---which is an assumption this implementation leans
-    on. Furthermore, a quantum annealer samples at an effective inverse temperature (beta) that is
-    not guaranteed to be 1. This poses a problem when the Ising module is used in conjunction with
-    other modules, where---if beta is not accounted for---gradient estimates will be off by a
-    factor equal to beta. In other words, the effective learning rate of this layer will differ
-    from other parameters by a factor of beta. To account for beta, the sampler has to be given
-    the biases scaled by ``1/beta``, which is the ``prefactor`` of a
-    :class:`~dwave.plugins.torch.samplers.DimodSampler`. To estimate beta from a set of samples,
-    use the method :meth:`estimate_betas`. See
+    temperature under the given biases. A :class:`~dwave.plugins.torch.samplers.BlockSampler`
+    starts new Markov chains from random spins at every call of ``sample_biases``; with the few
+    sweeps of a short ``schedule`` they meet this assumption only approximately. In practice,
+    when sampling using a quantum annealer, samples are not guaranteed to be Boltzmann---which is
+    an assumption this implementation leans on. Furthermore, a quantum annealer samples at an
+    effective inverse temperature (beta) that is not guaranteed to be 1. This poses a problem when
+    the Ising module is used in conjunction with other modules, where---if beta is not accounted
+    for---gradient estimates will be off by a factor equal to beta. In other words, the effective
+    learning rate of this layer will differ from other parameters by a factor of beta. To account
+    for beta, the sampler has to be given the biases scaled by ``1/beta``, which is the
+    ``prefactor`` of a :class:`~dwave.plugins.torch.samplers.DimodSampler`. To estimate beta from
+    a set of samples, use the method :meth:`estimate_betas`. See
     `Global Warming: Temperature Estimation in Annealers <https://doi.org/10.3389/fict.2016.00023>`_
     for more on estimating beta.
 
@@ -133,7 +139,9 @@ class Ising(GraphIndex):
         Returns:
             torch.Tensor: The statistic of the samples, of shape ``(*batch, D)``.
         """
-        return expectation(self, linear, quadratic, spins, self.statistic, *inputs)
+        return expectation(
+            self, spins, self.statistic, *inputs, linear=linear, quadratic=quadratic
+        )
 
     def estimate_betas(
         self, linear: torch.Tensor, quadratic: torch.Tensor, spins: torch.Tensor
@@ -160,4 +168,4 @@ class Ising(GraphIndex):
             in ``torch.float64``; ``inf`` for a model none of whose sampled spins is excited
             against its effective field and ``-inf`` for one all of whose spins are.
         """
-        return fit_inverse_temperature(self, linear, quadratic, spins).beta
+        return fit_inverse_temperature(self, spins, linear=linear, quadratic=quadratic).beta

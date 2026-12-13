@@ -64,13 +64,13 @@ def _scale_and_clip(
 
 def to_bqm(
     graph: GraphIndex,
-    linear: torch.Tensor,
-    quadratic: torch.Tensor,
+    linear: torch.Tensor | None = None,
+    quadratic: torch.Tensor | None = None,
     scalar: float = 1.0,
     linear_range: tuple[float, float] | None = None,
     quadratic_range: tuple[float, float] | None = None,
 ) -> BinaryQuadraticModel:
-    """Converts the biases of an Ising model on a graph to a ``dimod.BinaryQuadraticModel``.
+    """Converts an Ising model on a graph to a ``dimod.BinaryQuadraticModel``.
 
     The biases are scaled by ``scalar`` and then clipped to ``linear_range`` and
     ``quadratic_range`` (if given), which is how a Hamiltonian is prepared for a sampler that
@@ -80,27 +80,28 @@ def to_bqm(
 
     Args:
         graph (GraphIndex): The graph of the model, for example a
-            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine` or an
-            :class:`~dwave.plugins.torch.nn.Ising` layer. Its nodes label the variables and its
-            edges are the interactions.
-        linear (torch.Tensor): Linear biases of shape ``(graph.n_nodes,)``, in the order of
-            ``graph.nodes``.
-        quadratic (torch.Tensor): Quadratic biases of shape ``(graph.n_edges,)``, in the order of
-            ``graph.edges``.
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`, converted with
+            its own biases as ``to_bqm(model)``, or an :class:`~dwave.plugins.torch.nn.Ising`
+            layer. Its nodes label the variables and its edges are the interactions.
+        linear (torch.Tensor, optional): Linear biases of shape ``(graph.n_nodes,)``, in the
+            order of ``graph.nodes``. Defaults to ``None``, the graph module's own.
+        quadratic (torch.Tensor, optional): Quadratic biases of shape ``(graph.n_edges,)``, in
+            the order of ``graph.edges``. Defaults to ``None``, the graph module's own.
         scalar (float): Scaling applied to all biases prior to clipping. Defaults to 1.
         linear_range (tuple[float, float], optional): Minimum and maximum of the linear biases.
         quadratic_range (tuple[float, float], optional): Minimum and maximum of the quadratic
             biases.
 
     Raises:
+        TypeError: If biases are left out and the graph module holds none of its own.
         ValueError: If the number of biases does not match the number of nodes or edges.
 
     Returns:
         dimod.BinaryQuadraticModel: The (scaled and clipped) model in the ``SPIN`` vartype, with
         its variables in the order of ``graph.nodes``.
     """
-    linear = linear.detach()
-    quadratic = quadratic.detach()
+    linear = (graph._own("linear") if linear is None else linear).detach()
+    quadratic = (graph._own("quadratic") if quadratic is None else quadratic).detach()
     if tuple(linear.shape) != (graph.n_nodes,):
         raise ValueError(
             f"Expected {graph.n_nodes} linear biases (one per node), got shape "

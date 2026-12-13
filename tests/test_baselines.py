@@ -24,6 +24,7 @@ standard errors) that do not flake; the random draws are seeded for reproducibil
 import itertools
 import math
 import unittest
+import unittest.mock
 import warnings
 
 import numpy as np
@@ -317,9 +318,10 @@ class TestNearestCorrelation(SeededTestCase):
         self.assertTrue(torch.equal(out.diagonal(), torch.ones(6, dtype=F64)))
 
     def test_higham_2002_example(self):
-        # Higham (2002, IMA J. Numer. Anal. 22:329), section 4: the nearest correlation matrix to
-        # [[1, 1, 0], [1, 1, 1], [0, 1, 1]] has off-diagonals 0.7607 (adjacent) and 0.1573
-        # (corner); the eigenvalue floor of 1e-4 moves them by O(1e-4).
+        # Higham (2002, IMA J. Numer. Anal. 22:329), section 2, the illustration that follows
+        # Theorem 2.5: the nearest correlation matrix to [[1, 1, 0], [1, 1, 1], [0, 1, 1]] has
+        # off-diagonals 0.7607 (adjacent) and 0.1573 (corner); the eigenvalue floor of 1e-4
+        # moves them by O(1e-4).
         corr = t64([[1, 1, 0], [1, 1, 1], [0, 1, 1]])
         out, iterations, residual = _nearest_correlation(corr, FLOOR, 1e-8, 2000)
         self.assertGreaterEqual(iterations, 1)
@@ -388,6 +390,7 @@ class TestCheckFitInput(SeededTestCase):
 
 class TestDichotomizedGaussian(SeededTestCase):
     FIT_INFO_KEYS = {
+        "constant_columns",
         "boundary_pairs",
         "nonconverged_pairs",
         "max_probability_residual",
@@ -503,8 +506,12 @@ class TestDichotomizedGaussian(SeededTestCase):
         x = random_spins(200, 3)
         x[:, 1] = 1.0
         model = DichotomizedGaussian(3)
-        with self.assertWarnsRegex(RuntimeWarning, "only one sign"):
+        with self.assertWarnsRegex(RuntimeWarning, "only one sign") as caught:
             model.fit(x)
+        # the warning is attributed to the line that called fit, so that Python's default
+        # filter shows it once per call site, and the record counts the column
+        self.assertEqual(caught.filename, __file__)
+        self.assertEqual(model.fit_info["constant_columns"], 1)
         self.assertTrue(bool(torch.isfinite(model.mu).all()))
         self.assertAlmostEqual(float(model.mu[1]), float(ndtri(t64(200.5 / 201))), places=12)
         self.assertEqual(model.corr[1].tolist(), [0.0, 1.0, 0.0])
@@ -524,8 +531,21 @@ class TestDichotomizedGaussian(SeededTestCase):
             model.fit(x)
         self.assertLess(float((model.mu - mu).abs().max()), 0.06)
         self.assertLess(float((model.corr - corr).abs().max()), 0.08)
+        self.assertEqual(model.fit_info["constant_columns"], 0)
         self.assertEqual(model.fit_info["boundary_pairs"], 0)
         self.assertEqual(model.fit_info["nonconverged_pairs"], 0)
+
+    def test_boundary_warning_is_attributed_to_the_caller(self):
+        # two identical columns: their pair is stored at the correlation cap
+        x = random_spins(400, 3)
+        x[:, 2] = x[:, 0]
+        model = DichotomizedGaussian(3)
+        with self.assertWarnsRegex(RuntimeWarning, "correlation boundary for 1 pairs") as caught:
+            model.fit(x)
+        self.assertEqual(caught.filename, __file__)
+        self.assertEqual(model.fit_info["boundary_pairs"], 1)
+        self.assertEqual(model.fit_info["constant_columns"], 0)
+        self.assertFalse(model.corr.requires_grad)
 
     def test_samples_reproduce_the_fitted_moments(self):
         d, n = 5, 65536
@@ -547,6 +567,34 @@ class TestDichotomizedGaussian(SeededTestCase):
         self.assertTrue(is_spin_matrix(y, 17, 4))
         self.assertEqual(y.device, model.corr.device)
         self.assertTrue(is_spin_matrix(DichotomizedGaussian(3).sample(5), 5, 3))  # unfitted: coins
+
+    def test_cholesky_factor_is_kept_until_the_correlations_change(self):
+        # Drawing repeatedly, as a prior does at every step of a training loop, factorizes the
+        # correlation matrix once; a fit, a loaded state or a write into the buffer factorizes
+        # anew, so the draws always follow the correlations the model holds
+        d = 4
+        first, second = (
+            sign_of_gaussian(torch.randn(d) * 0.3, random_correlation(d), 4096) for _ in range(2)
+        )
+        model = DichotomizedGaussian(d)
+        model.fit(first)
+        cholesky = torch.linalg.cholesky
+        with unittest.mock.patch("torch.linalg.cholesky", side_effect=cholesky) as factorize:
+            for _ in range(5):
+                model.sample(8)
+            self.assertEqual(1, factorize.call_count)
+            torch.testing.assert_close(model._cholesky() @ model._cholesky().mT, model.corr)
+            model.fit(second)
+            model.sample(8)
+            self.assertEqual(2, factorize.call_count)
+            torch.testing.assert_close(model._cholesky() @ model._cholesky().mT, model.corr)
+            with torch.no_grad():  # a write into the buffer, as when a prior is assembled by hand
+                model.corr.copy_(torch.eye(d, dtype=model.corr.dtype))
+            model.sample(8)
+            self.assertEqual(3, factorize.call_count)
+            torch.testing.assert_close(model._cholesky(), torch.eye(d, dtype=model.corr.dtype))
+            model.double().sample(8)  # the same matrix in the same dtype: nothing to redo
+            self.assertEqual(3, factorize.call_count)
 
     def test_state_dict_round_trip_samples_without_refitting(self):
         d = 4

@@ -44,6 +44,15 @@ class BlockSampler(TorchSampler):
     block for the whole batch, and is available whatever the sampler is bound to, for example an
     :class:`~dwave.plugins.torch.nn.Ising` layer.
 
+    The chains are correct in the limit of many sweeps only. The number of sweeps that chains
+    need to forget their initial states depends on the model and is not known in advance, and
+    chains rarely cross between well-separated modes of a distribution, for which
+    :class:`~dwave.plugins.torch.samplers.ParallelTemperingSampler` exists. Every call reads the
+    current biases of the model, so persistent chains follow a model that is being trained,
+    which is known as persistent contrastive divergence. They lag behind it, however: after the
+    biases have changed, the chains still hold samples of the earlier model, and a gradient
+    estimated from them is unbiased only if they follow the model's current distribution.
+
     Block-Gibbs and Block-Metropolis obey detailed balance and are ergodic methods at finite
     nonzero temperature which, at fixed parameters, converge upon Boltzmann distributions.
     Block-Metropolis allows higher acceptance rates for proposals (faster single-step mixing), but
@@ -216,7 +225,8 @@ class BlockSampler(TorchSampler):
             )
         if not torch.all(initial_states.abs() == 1):
             raise ValueError("Initial states contain nonspin values.")
-        return initial_states.float()
+        # A copy: the chains are updated in place and must not be the caller's tensor
+        return initial_states.to(torch.float32, copy=True)
 
     # ------------------------------------------------------------------ properties ---------------
 
@@ -229,7 +239,7 @@ class BlockSampler(TorchSampler):
     @property
     def num_chains(self) -> int:
         """Number of persistent Markov chains."""
-        return self.state.shape[0]
+        return self.state.shape[-2]
 
     @property
     def seed(self) -> int | None:
@@ -354,7 +364,9 @@ class BlockSampler(TorchSampler):
                 )
 
     @torch.no_grad()
-    def sample(self, x: torch.Tensor | None = None, num_samples: int = 1) -> torch.Tensor:
+    def sample(
+        self, x: torch.Tensor | None = None, num_samples: int | None = None
+    ) -> torch.Tensor:
         """Performs block updates on the model's parameters.
 
         Without ``x``, every persistent chain is advanced by one sweep per inverse temperature in
@@ -363,28 +375,57 @@ class BlockSampler(TorchSampler):
         of ``x`` are initialized with random spins at the unobserved entries, swept through the
         schedule with the observed spins held fixed, and returned. The persistent chains are not
         modified. If the unobserved spins of a row all belong to a single block, one Gibbs sweep
-        yields an exact conditional sample.
+        yields an exact conditional sample, and so it does whenever no two unobserved spins of
+        the row are adjacent. Unobserved spins that are adjacent are the state of a Markov chain
+        of ``len(schedule)`` sweeps from a random start, which follows the conditional
+        distribution only approximately: give the schedule several sweeps.
 
         Args:
             x (torch.Tensor, optional): Partially observed spins of shape ``(..., n_nodes)`` with
                 ``torch.nan`` marking the spins to sample. Defaults to ``None``.
-            num_samples (int): Number of conditional samples per row of ``x``. Defaults to 1.
+            num_samples (int, optional): Number of conditional samples per row of ``x``.
+                Defaults to ``None``, one sample per row. It belongs to conditional sampling:
+                without ``x`` the number of samples is the number of chains.
 
         Raises:
             TypeError: If the sampler is not bound to a
                 :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`.
+            ValueError: If ``num_samples`` is given without ``x``, or is not positive.
 
         Returns:
             torch.Tensor: Spins of shape ``(num_chains, n_nodes)`` if ``x`` is ``None``, otherwise
             of shape ``(..., num_samples, n_nodes)``.
         """
         model = self._require_model()
+        if x is not None:
+            return self._sample_conditional(
+                x, 1 if num_samples is None else num_samples, self.schedule
+            )
+        self._refuse_num_samples(num_samples)
         linear, quadratic_matrix = model.linear, model.quadratic_matrix(model.quadratic)
-        if x is None:
-            for beta in self.schedule:
-                self._step(beta, self.state, linear, quadratic_matrix)
-            return self.state.clone()
+        for beta in self.schedule:
+            self._step(beta, self.state, linear, quadratic_matrix)
+        return self.state.clone()
 
+    def _refuse_num_samples(self, num_samples: int | None) -> None:
+        """Raise if a number of samples was asked of the persistent chains, which return one
+        sample per chain."""
+        if num_samples is not None:
+            raise ValueError(
+                "`num_samples` is the number of conditional samples per row of `x`. Without `x`, "
+                "the sampler returns its persistent chains, one sample per chain "
+                f"({self.num_chains} here): set `num_chains` when constructing the sampler."
+            )
+
+    @torch.no_grad()
+    def _sample_conditional(
+        self, x: torch.Tensor, num_samples: int, schedule: tuple[float, ...]
+    ) -> torch.Tensor:
+        """Sample the ``torch.nan`` entries of ``x`` conditioned on its ``±1`` entries, with one
+        sweep per inverse temperature of ``schedule`` from random spins at the unobserved
+        entries; see :meth:`sample`."""
+        model = self._require_model()
+        linear, quadratic_matrix = model.linear, model.quadratic_matrix(model.quadratic)
         if num_samples < 1:
             raise ValueError("`num_samples` should be a positive integer.")
         x, clamp_mask, batch_shape = self._validate_conditional_input(x)
@@ -393,7 +434,7 @@ class BlockSampler(TorchSampler):
 
         random_spins = self._random_spins(*x.shape, device=x.device, dtype=x.dtype)
         state = torch.where(clamp_mask, x, random_spins)
-        for beta in self.schedule:
+        for beta in schedule:
             self._step(beta, state, linear, quadratic_matrix, clamp_mask, x)
         return state.reshape(*batch_shape, num_samples, model.n_nodes)
 
@@ -420,6 +461,18 @@ class BlockSampler(TorchSampler):
         Returns:
             torch.Tensor: Spins of shape ``(*batch, num_samples, n_nodes)``.
         """
+        return self._sample_biases(linear, quadratic, num_samples, self.schedule)
+
+    @torch.no_grad()
+    def _sample_biases(
+        self,
+        linear: torch.Tensor,
+        quadratic: torch.Tensor,
+        num_samples: int,
+        schedule: tuple[float, ...],
+    ) -> torch.Tensor:
+        """Sample a batch of Ising models given by their biases, with one sweep per inverse
+        temperature of ``schedule`` from random spins; see :meth:`sample_biases`."""
         if num_samples < 1:
             raise ValueError("`num_samples` should be a positive integer.")
         batch_shape = self.model.validate_biases(linear, quadratic)
@@ -428,6 +481,6 @@ class BlockSampler(TorchSampler):
         state = self._random_spins(
             *batch_shape, num_samples, self.model.n_nodes, device=linear.device, dtype=linear.dtype
         )
-        for beta in self.schedule:
+        for beta in schedule:
             self._step(beta, state, linear, quadratic_matrix)
         return state

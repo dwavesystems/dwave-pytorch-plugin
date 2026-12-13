@@ -13,9 +13,9 @@
 # limitations under the License.
 """Tests of the kernel-score evaluation: the histogram estimator against its per-entry
 reference and closed-form block variances, the evaluator against ``blocked_scores``, the
-calibration rule, the loss against the estimator, the selection-bias measurement, the dtype and
-device contract, and the plots. Assertions are structural, exact, or statistical with bounds
-wide enough not to flake; the random fixtures are seeded."""
+calibration rule, the differentiable loss against the estimator, the selection-bias measurement,
+the dtype and device contract, and the plots. Assertions are structural, exact, or statistical
+with bounds wide enough not to flake; the random fixtures are seeded."""
 
 import math
 import pathlib
@@ -30,6 +30,7 @@ import dwave.plugins.torch.evaluation.estimator as estimator
 import dwave.plugins.torch.kernels as kernels
 from dwave.plugins.torch.evaluation import UNIFORM, Calibration, Evaluator, blocked_scores
 from dwave.plugins.torch.kernels import kernel_profiles, uniform_kernel_mean
+from dwave.plugins.torch.nn.functional import maximum_mean_discrepancy_loss
 from tests.helper_functions import enumerate_walsh
 
 try:
@@ -40,8 +41,8 @@ except ImportError:  # pragma: no cover
     PathCollection = None
 
 N = 24
-# block_size=32 gives B=32 blocks at the 1024-row test fixtures (and the minimum 8 at the
-# 256-row calibration splits): the noise-level bounds below are ratios of degenerate
+# block_size=32 gives B=32 blocks at the 1024-row reference fixtures (and the minimum 8 at the
+# 256-row calibration samples): the noise-level bounds below are ratios of degenerate
 # U-statistics to their standard errors, heavier-tailed than a t-statistic on 31 degrees of
 # freedom, and 7 se keeps 25 of them per test from flaking
 BS = 32
@@ -126,7 +127,7 @@ class TestUniformArm(unittest.TestCase):
             self.states[torch.randint(0, 1 << n, (512,), generator=GENERATOR).numpy()],
             dtype=torch.float64,
         )
-        ev_ = Evaluator(spins, spins, spins, block_size=64, alpha=alpha)
+        ev_ = Evaluator(spins, block_size=64, alpha=alpha)
         self.assertEqual(ev_.profile_names[0], "alpha")
         row = ev_.profiles[0].numpy()
         self.assertAlmostEqual(float(row[0]), float(alpha.sum()), places=12)
@@ -252,7 +253,7 @@ class TestEstimator(SeededTestCase):
             with self.assertRaisesRegex(ValueError, "non-empty"):
                 blocked_scores(bad, {"m": bad}, 1, table)
         with self.assertRaisesRegex(ValueError, "non-empty"):
-            Evaluator(good, good, torch.ones((32, 0)), block_size=4)
+            Evaluator(torch.ones((32, 0)), block_size=4)
         with self.assertRaisesRegex(ValueError, "shape"):
             blocked_scores(good, {"m": good[:32]}, 8, table)
         with self.assertRaisesRegex(ValueError, "at least one model"):
@@ -306,18 +307,18 @@ class TestEstimator(SeededTestCase):
         with self.assertRaisesRegex(ValueError, "counts exactly"):
             blocked_scores(x32, {"m": x32}, 2, kernel_profiles(4, dtype=torch.float32))
         with self.assertRaisesRegex(ValueError, "counts exactly"):
-            Evaluator(x32.repeat(4, 1), x32.repeat(4, 1), x32.repeat(4, 1), block_size=4097)
+            Evaluator(x32.repeat(4, 1), block_size=4097)
 
     def test_degenerate_zero_spread(self):
         # constant rows make every block identical, so se = 0 exactly, and the estimates are
         # exact too: x against -x flips every odd-order coefficient end to end (Delta W = +-2),
         # so the mean squared coefficient error is exactly 4 at odd k; a copy scores exactly 0
         x = torch.ones((1024, 16), dtype=torch.float64)
-        ev_ = Evaluator(x, x, x, block_size=64)
-        scores, se = ev_.score(-x, "test")
+        ev_ = Evaluator(x, block_size=64)
+        scores, se = ev_.score(-x)
         self.assertEqual(float(scores[1]), 4.0)
         self.assertEqual(float(se[1]), 0.0)
-        same, same_se = ev_.score(x.clone(), "test")
+        same, same_se = ev_.score(x.clone())
         self.assertEqual(float(same[1]), 0.0)
         self.assertEqual(float(same_se[1]), 0.0)
         # the score-side contract is depth-free: a deep explicit order reads exactly 4
@@ -328,15 +329,15 @@ class TestEstimator(SeededTestCase):
 
     def test_deterministic_in_its_inputs(self):
         # no randomness anywhere in a score: rows are consumed in order, so two calls on the
-        # same arrays agree bitwise, the same test rows give every candidate the same reference
-        # values, and the calibration splits never enter a score
+        # same arrays agree bitwise, and the same reference rows give every candidate the same
+        # reference values, whichever evaluator holds them
         x, g = mixture(512), mixture(512)
-        ev_ = Evaluator(mixture(256), mixture(256), x, BS)
-        a, b = ev_.score(g, "test"), ev_.score(g, "test")
-        other = Evaluator(indep(256), indep(256), x, BS)
+        ev_ = Evaluator(x, BS)
+        a, b = ev_.score(g), ev_.score(g)
+        other = Evaluator(x.clone(), BS)
         for first, second in zip(a, b, strict=True):
             self.assertTrue(torch.equal(first, second))
-        for first, second in zip(a, other.score(g, "test"), strict=True):
+        for first, second in zip(a, other.score(g), strict=True):
             self.assertTrue(torch.equal(first, second))
         for first, second in zip(ev_.uniform_score(), other.uniform_score(), strict=True):
             self.assertTrue(torch.equal(first, second))  # the shared arm, whatever the candidate
@@ -353,29 +354,19 @@ class TestEvaluator(SeededTestCase):
         cls.val = mixture(256)
         cls.gen_same = mixture(1024)
         cls.gen_indep = indep(1024)
-        cls.evaluator = Evaluator(cls.train, cls.val, cls.x, block_size=BS)
+        cls.evaluator = Evaluator(cls.x, block_size=BS)
 
     def test_structure_and_index_convention(self):
         ev_ = self.evaluator
-        self.assertEqual((ev_.dim, ev_.block_size), (N, BS))
-        self.assertEqual(
-            (ev_.num_blocks("train"), ev_.num_blocks("val"), ev_.num_blocks("test")), (64, 8, 32)
-        )
+        self.assertEqual((ev_.dim, ev_.block_size, ev_.num_blocks), (N, BS, 32))
         self.assertIsNone(ev_.alpha)
         self.assertEqual(len(ev_.profile_names), N + 1)
         self.assertEqual(ev_.profile_names[:3], ("gaussian", "order 1", "order 2"))
-        for name, rows in (("train", 2048), ("val", 256), ("test", 1024)):
-            split = ev_.split(name)
-            self.assertEqual((tuple(split.shape), split.dtype), ((rows, N), torch.float64))
-            self.assertIs(split, getattr(ev_, name))
-            self.assertIs(split, ev_.splits[name])
-        self.assertTrue(torch.equal(ev_.test, self.x))
-        with self.assertRaisesRegex(ValueError, "split must be one of"):
-            ev_.split("holdout")
-        # score: two tensors in the splits' dtype, one entry per profile ([0] gaussian, [k]
+        self.assertIs(ev_.reference, self.x)  # held as passed, not copied
+        # score: two tensors in the reference's dtype, one entry per profile ([0] gaussian, [k]
         # order k), bitwise the module-level blocked_scores on the same rows: one battery, one
         # code path
-        scores, se = ev_.score(self.gen_same, "test")
+        scores, se = ev_.score(self.gen_same)
         for values in (scores, se):
             self.assertEqual((tuple(values.shape), values.dtype), ((N + 1,), torch.float64))
         direct = blocked_scores(self.x, {"xgen": self.gen_same}, 32, kernel_profiles(N)).scores
@@ -383,32 +374,58 @@ class TestEvaluator(SeededTestCase):
         self.assertTrue(torch.equal(se, direct[:, 0, :].std(1) / math.sqrt(32)))
         self.assertTrue(torch.equal(ev_.profiles, kernel_profiles(N)))
         self.assertIs(ev_.profiles, ev_.profiles)  # the evaluator's own table, not a copy
-        # the reference: the split against the analytic uniform distribution, cached
+        # the reference against the analytic uniform distribution, cached
         data, data_se = ev_.uniform_score()
         direct_u = blocked_scores(self.x, {"u": UNIFORM}, 32, kernel_profiles(N)).scores[:, 0, :]
         self.assertTrue(torch.equal(data, direct_u.mean(1)))
         self.assertTrue(torch.equal(data_se, direct_u.std(1) / math.sqrt(32)))
-        self.assertTrue(torch.equal(ev_.uniform_score("test")[0], data))
-        # any split can be scored against, at its own shape and block count
+        self.assertIs(ev_.uniform_score()[0].__class__, torch.Tensor)
+        # another reference is another evaluator, at its own shape and block count
         sample = mixture(2048)
-        on_train, _ = ev_.score(sample, "train")
+        on_train, _ = Evaluator(self.train, BS).score(sample)
         direct_t = blocked_scores(self.train, {"xgen": sample}, 64, kernel_profiles(N)).scores
         self.assertTrue(torch.equal(on_train, direct_t[:, 0, :].mean(1)))
-        self.assertEqual(tuple(ev_.uniform_score("val")[0].shape), (N + 1,))
-        with self.assertRaisesRegex(ValueError, "same shape as train"):
-            ev_.score(self.gen_same, "train")
-        with self.assertRaisesRegex(ValueError, "split must be one of"):
-            ev_.score(self.gen_same, "holdout")
+        self.assertEqual(tuple(Evaluator(self.val, BS).uniform_score()[0].shape), (N + 1,))
+
+    def test_samples_are_cast_and_may_be_shorter_than_the_reference(self):
+        ev_ = self.evaluator
+        scores, se = ev_.score(self.gen_same)
+        # a sample of fewer rows is scored against the leading blocks of the reference, bitwise
+        # the module-level estimate on those rows, with a standard error over its own blocks
+        short, short_se = ev_.score(self.gen_same[:512])
+        direct = blocked_scores(
+            self.x[:512], {"xgen": self.gen_same[:512]}, 16, kernel_profiles(N)
+        ).scores[:, 0, :]
+        self.assertTrue(torch.equal(short, direct.mean(1)))
+        self.assertTrue(torch.equal(short_se, direct.std(1) / math.sqrt(16)))
+        # the analytic uniform model meets the same leading blocks as the samples beside it
+        both = ev_.blocked({"u": UNIFORM, "short": self.gen_same[:512]})
+        self.assertEqual((both.num_blocks, tuple(both.scores.shape)), (16, (N + 1, 2, 16)))
+        direct_u = blocked_scores(
+            self.x[:512], {"u": UNIFORM, "short": self.gen_same[:512]}, 16, kernel_profiles(N)
+        )
+        self.assertTrue(torch.equal(both.scores, direct_u.scores))
+        # spins are exact in every dtype, so a sample is cast to the reference's dtype: integer
+        # and single-precision spins score bitwise as their double-precision copies
+        for dtype in (torch.int8, torch.int64, torch.float32):
+            cast, cast_se = ev_.score(self.gen_same.to(dtype))
+            self.assertEqual(cast.dtype, torch.float64, dtype)
+            self.assertTrue(torch.equal(cast, scores), dtype)
+            self.assertTrue(torch.equal(cast_se, se), dtype)
+        # ...and the scores stay in the reference's dtype, here single precision
+        single = Evaluator(self.x.float(), BS).score(self.gen_same)[0]
+        self.assertEqual(single.dtype, torch.float32)
+        torch.testing.assert_close(single.double(), scores, rtol=1e-4, atol=1e-5)
 
     def test_same_distribution_measures_zero(self):
-        scores, se = self.evaluator.score(self.gen_same, "test")
+        scores, se = self.evaluator.score(self.gen_same)
         self.assertLess(float((scores / se).abs().max()), NOISE)
 
     def test_interaction_mismatch_measured_band_blind(self):
         # means match by construction AND the balanced mixture has zero odd-order structure,
         # so this mismatch is purely even-order: the odd orders are structurally blind to it,
         # while every entry that can see an even interaction order measures it
-        scores, se = self.evaluator.score(self.gen_indep, "test")
+        scores, se = self.evaluator.score(self.gen_indep)
         snr = scores / se
         for k in (1, 3):
             self.assertLess(abs(float(snr[k])), NOISE, k)
@@ -416,7 +433,7 @@ class TestEvaluator(SeededTestCase):
             self.assertGreater(float(snr[j]), 6.0, j)
 
     def test_uniform_score_is_the_data_spectrum(self):
-        # the split against the analytic uniform distribution: the mixture's Fourier weight is
+        # the reference against the analytic uniform distribution: the mixture's Fourier weight is
         # (1 - 2 eps)^(2k) at even k and exactly 0 at odd k; independent fair bits ARE the
         # uniform distribution, so their score estimates the same population values within noise
         data, data_se = self.evaluator.uniform_score()
@@ -427,36 +444,42 @@ class TestEvaluator(SeededTestCase):
             self.assertGreater(float(snr[k]), 10.0, k)
         for k in (1, 3):
             self.assertLess(abs(float(snr[k])), NOISE, k)
-        scores, se = self.evaluator.score(self.gen_indep, "test")
+        scores, se = self.evaluator.score(self.gen_indep)
         spread = torch.hypot(se, data_se)
         self.assertTrue(bool(((scores - data).abs() < 5 * spread).all()))
 
     def test_errors(self):
-        with self.assertRaisesRegex(ValueError, "same shape"):  # fewer rows
-            self.evaluator.score(self.gen_same[:512], "test")
-        with self.assertRaisesRegex(ValueError, "same shape"):  # fewer columns
-            self.evaluator.score(self.gen_same[:, :-1], "test")
-        with self.assertRaisesRegex(ValueError, "spins"):
-            self.evaluator.score(torch.zeros((1024, N), dtype=torch.float64), "test")
+        ev_ = self.evaluator
         with self.assertRaisesRegex(ValueError, "whole number of blocks"):
-            Evaluator(self.train, self.val, self.x[:1000], BS)
-        with self.assertRaisesRegex(ValueError, "too few blocks: test"):
-            Evaluator(self.train, self.val, self.x[:128], BS)
-        with self.assertRaisesRegex(ValueError, "too few blocks: val"):  # every split is blocked
-            Evaluator(self.train, self.val[:64], self.x, BS)
+            ev_.score(self.gen_same[:1000])
+        with self.assertRaisesRegex(ValueError, "too few blocks: model 'xquery'"):
+            ev_.score(self.gen_same[:128])
+        with self.assertRaisesRegex(ValueError, "more than the 1024 of the reference"):
+            ev_.score(mixture(2048))
+        with self.assertRaisesRegex(ValueError, "must have dim=24 columns"):  # fewer columns
+            ev_.score(self.gen_same[:, :-1])
+        with self.assertRaisesRegex(ValueError, "spins"):
+            ev_.score(torch.zeros((1024, N), dtype=torch.float64))
+        with self.assertRaisesRegex(ValueError, "spins"):  # soft spins are not cast into spins
+            ev_.score(0.5 * self.gen_same)
+        with self.assertRaisesRegex(ValueError, "at least one model"):
+            ev_.blocked({})
+        with self.assertRaisesRegex(ValueError, "same number of rows"):  # paired block by block
+            ev_.blocked({"long": self.gen_same, "short": self.gen_same[:512]})
+        with self.assertRaisesRegex(ValueError, "whole number of blocks"):
+            Evaluator(self.x[:1000], BS)
+        with self.assertRaisesRegex(ValueError, "too few blocks: reference"):
+            Evaluator(self.x[:128], BS)
         for bad in (0, 1):
             with self.assertRaisesRegex(ValueError, "block_size", msg=repr(bad)):
-                Evaluator(self.train, self.val, self.x, bad)
-        with self.assertRaisesRegex(ValueError, "test must be spins"):
-            Evaluator(self.train, self.val, torch.zeros((1024, N), dtype=torch.float64), BS)
-        with self.assertRaisesRegex(ValueError, "train must be spins"):
-            Evaluator(torch.zeros((2048, N), dtype=torch.float64), self.val, self.x, BS)
-        with self.assertRaisesRegex(ValueError, "val must be spins .* floating dtype"):
-            Evaluator(self.train, self.val.to(torch.int8), self.x, BS)
-        with self.assertRaisesRegex(ValueError, "val must have dim"):
-            Evaluator(self.train, self.val[:, :-1], self.x, BS)
-        with self.assertRaisesRegex(ValueError, "train must be a non-empty"):
-            Evaluator(self.train[:0], self.val, self.x, BS)
+                Evaluator(self.x, bad)
+        with self.assertRaisesRegex(ValueError, "reference must be spins"):
+            Evaluator(torch.zeros((1024, N), dtype=torch.float64), BS)
+        # the reference sets the dtype the scores are computed in, so it is not cast
+        with self.assertRaisesRegex(ValueError, "reference must be spins .* floating dtype"):
+            Evaluator(self.x.to(torch.int8), BS)
+        with self.assertRaisesRegex(ValueError, "reference must be a non-empty"):
+            Evaluator(self.x[:0], BS)
 
     def test_alpha_row_is_profile_zero(self):
         # holding kernel weights swaps row 0 of the battery from gaussian to the alpha kernel
@@ -464,7 +487,7 @@ class TestEvaluator(SeededTestCase):
         # per-block scores are, by linearity, the same combination of the order rows' per-block
         # scores, and agree with scoring the row directly; the order rows are untouched
         alpha = torch.rand(N, dtype=torch.float64) + 0.05
-        ev_ = Evaluator(self.train, self.val, self.x, BS, alpha=alpha)
+        ev_ = Evaluator(self.x, BS, alpha=alpha)
         self.assertTrue(torch.equal(ev_.alpha, alpha))  # as given: nothing is normalized
         given = alpha.clone()
         alpha.zero_()  # ...in a copy, so the caller's tensor cannot change the row afterwards
@@ -477,7 +500,7 @@ class TestEvaluator(SeededTestCase):
         torch.testing.assert_close(profiles[0], ev_.alpha @ profiles[1:], rtol=0, atol=0)
         # the value at distance 0 is the weights' sum, not 1
         self.assertAlmostEqual(float(profiles[0, 0]), float(alpha.sum()), places=12)
-        scores, se = ev_.score(self.gen_indep, "test")
+        scores, se = ev_.score(self.gen_indep)
         blocked = ev_.blocked({"xgen": self.gen_indep}).scores
         self.assertEqual(tuple(blocked.shape), (N + 1, 1, 32))
         combined = torch.einsum("k,kmb->mb", ev_.alpha, blocked[1:])
@@ -485,7 +508,7 @@ class TestEvaluator(SeededTestCase):
         direct = blocked_scores(self.x, {"xgen": self.gen_indep}, 32, profiles[:1]).scores[0, 0]
         torch.testing.assert_close(blocked[0, 0], direct, rtol=1e-12, atol=1e-13)
         self.assertAlmostEqual(float(scores[0]), float((ev_.alpha * scores[1:]).sum()), places=12)
-        plain_scores, plain_se = self.evaluator.score(self.gen_indep, "test")
+        plain_scores, plain_se = self.evaluator.score(self.gen_indep)
         self.assertTrue(torch.equal(scores[1:], plain_scores[1:]))
         self.assertTrue(torch.equal(se[1:], plain_se[1:]))
         data = ev_.uniform_score()[0]
@@ -495,7 +518,7 @@ class TestEvaluator(SeededTestCase):
         # weights as given (unit weights make row 0 the sum of the order rows, not their mean)
         ev_.alpha = None
         self.assertEqual(ev_.profile_names[0], "gaussian")
-        self.assertTrue(torch.equal(ev_.score(self.gen_indep, "test")[0], plain_scores))
+        self.assertTrue(torch.equal(ev_.score(self.gen_indep)[0], plain_scores))
         ev_.alpha = torch.ones(N, dtype=torch.float64)
         self.assertTrue(torch.equal(ev_.alpha, torch.ones(N, dtype=torch.float64)))
         flat = ev_.uniform_score()[0]
@@ -504,12 +527,12 @@ class TestEvaluator(SeededTestCase):
         one = torch.zeros(N, dtype=torch.float64)
         one[1] = 3.0
         ev_.alpha = one
-        one_scores = ev_.score(self.gen_indep, "test")[0]
+        one_scores = ev_.score(self.gen_indep)[0]
         torch.testing.assert_close(one_scores[0], 3.0 * one_scores[2], rtol=1e-15, atol=0)
         torch.testing.assert_close(ev_.profiles[0], 3.0 * ev_.profiles[2], rtol=1e-15, atol=0)
 
     def test_alpha_validation(self):
-        ev_ = Evaluator(self.train, self.val, self.x, BS)
+        ev_ = Evaluator(self.x, BS)
         for label, bad in {
             "2-D": torch.ones((2, N)),
             "empty": torch.ones(0),
@@ -527,30 +550,28 @@ class TestEvaluator(SeededTestCase):
                 ev_.alpha = torch.full((N,), value)
         self.assertIsNone(ev_.alpha)  # a rejected assignment leaves the weights unchanged
         with self.assertRaisesRegex(ValueError, "alpha"):
-            Evaluator(self.train, self.val, self.x, BS, alpha=torch.ones(3))
-        # array-likes are not converted: alpha must be a tensor, kept in its own dtype and device
+            Evaluator(self.x, BS, alpha=torch.ones(3))
+        # array-likes are not converted: alpha must be a tensor
         with self.assertRaisesRegex(ValueError, "alpha must be a 1-D tensor"):
             ev_.alpha = [1.0] * N
         ev_.alpha = torch.ones(N, dtype=torch.float64)
         self.assertEqual(ev_.alpha.dtype, torch.float64)
-        # a float32 alpha is stored as given and fails inside torch when the alpha row forms
+        # weights that were saved in another dtype are held in the reference's, so the alpha row
+        # forms whatever they were saved as
         ev_.alpha = torch.ones(N)
-        self.assertEqual(ev_.alpha.dtype, torch.float32)
-        with self.assertRaises(RuntimeError):
-            _ = ev_.profiles
+        self.assertEqual(ev_.alpha.dtype, torch.float64)
+        torch.testing.assert_close(ev_.profiles[0], ev_.profiles[1:].sum(0))
 
-    def test_blocked_scores_many_models_against_a_split(self):
+    def test_blocked_scores_many_models_against_the_reference(self):
         # several models at once, the reference half cached: bitwise the module-level
-        # blocked_scores on the same rows, and the split's shape is enforced
+        # blocked_scores on the same rows
         ys = {"same": self.gen_same, "u": UNIFORM, "indep": self.gen_indep}
         got = self.evaluator.blocked(ys)
         self.assertEqual(got.model_names, ("same", "u", "indep"))
         self.assertEqual((got.num_blocks, got.block_size), (32, BS))
         direct = blocked_scores(self.x, ys, 32, kernel_profiles(N))
         self.assertTrue(torch.equal(got.scores, direct.scores))
-        with self.assertRaisesRegex(ValueError, "same shape as test"):
-            self.evaluator.blocked({"short": self.gen_same[:512]})
-        on_val = self.evaluator.blocked({"u": UNIFORM, "m": mixture(256)}, "val")
+        on_val = Evaluator(self.val, BS).blocked({"u": UNIFORM, "m": mixture(256)})
         self.assertEqual((tuple(on_val.scores.shape), on_val.num_blocks), ((N + 1, 2, 8), 8))
 
     def test_high_dimension_stays_finite(self):
@@ -559,7 +580,7 @@ class TestEvaluator(SeededTestCase):
         n = 1202
         uniform = torch.randint(0, 2, (1024, n), dtype=torch.float64) * 2 - 1
         alpha = torch.ones(n, dtype=torch.float64)
-        ev_ = Evaluator(uniform, uniform, uniform, block_size=128, alpha=alpha)
+        ev_ = Evaluator(uniform, block_size=128, alpha=alpha)
         data, data_se = ev_.uniform_score()
         self.assertEqual(tuple(data.shape), (n + 1,))
         self.assertTrue(bool(torch.isfinite(data).all()))
@@ -568,32 +589,27 @@ class TestEvaluator(SeededTestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_device_round_trip(self):
-        # nothing is moved: tables, splits, scores, and losses live where the caller put them;
-        # CPU and CUDA agree to float tolerance; a tensor on the other device fails inside torch
+        # the computation runs where the reference lives: tables and scores are on its device,
+        # samples and calibration samples are moved there, and CPU and CUDA agree to float
+        # tolerance
         x, g, cal = mixture(512), mixture(512, 0.16), mixture(256)
-        on_cpu = Evaluator(cal, cal, x, block_size=BS)
-        on_gpu = Evaluator(cal.cuda(), cal.cuda(), x.cuda(), block_size=BS)
-        for split in ("train", "val", "test"):
-            self.assertEqual(on_gpu.split(split).device.type, "cuda")
-        a, b = on_cpu.score(g, "test"), on_gpu.score(g.cuda(), "test")
-        self.assertEqual((b[0].device.type, b[1].device.type), ("cuda", "cuda"))
-        torch.testing.assert_close(b[0].cpu(), a[0], rtol=1e-11, atol=1e-13)
+        on_cpu = Evaluator(x, block_size=BS)
+        on_gpu = Evaluator(x.cuda(), block_size=BS)
+        self.assertEqual(on_gpu.reference.device.type, "cuda")
+        self.assertEqual(on_gpu.profiles.device.type, "cuda")
+        a = on_cpu.score(g)
+        for sample in (g.cuda(), g):  # a CPU sample is moved to the CUDA reference
+            b = on_gpu.score(sample)
+            self.assertEqual((b[0].device.type, b[1].device.type), ("cuda", "cuda"))
+            torch.testing.assert_close(b[0].cpu(), a[0], rtol=1e-11, atol=1e-13)
         torch.testing.assert_close(
             on_gpu.uniform_score()[0].cpu(), on_cpu.uniform_score()[0], rtol=1e-11, atol=1e-13
         )
-        soft = torch.tanh(torch.randn(64, N, device="cuda", dtype=torch.float64)).requires_grad_()
-        loss = on_gpu.compute_loss(soft, 32)
-        self.assertEqual(loss.device.type, "cuda")
-        loss[0].backward()
-        self.assertEqual(soft.grad.device.type, "cuda")
-        self.assertEqual(on_gpu.compute_loss(g[:64].cuda(), x=x[:64].cuda()).device.type, "cuda")
-        with self.assertRaises(RuntimeError):  # a CPU sample is not moved to the CUDA splits
-            on_gpu.score(g, "test")
-        with self.assertRaises(RuntimeError):  # a CPU batch against a CUDA reference draw
-            on_gpu.compute_loss(g[:64], 32)
-        mixed = Evaluator(cal, cal.cuda(), x, block_size=BS)  # constructs; fails on use
-        with self.assertRaises(RuntimeError):
-            mixed.uniform_score("val")
+        self.assertEqual(on_cpu.score(g.cuda())[0].device.type, "cpu")
+        weights = on_gpu.calibrate(mixture(512), cal).alpha
+        self.assertEqual((weights.device.type, on_gpu.alpha.device.type), ("cuda", "cuda"))
+        on_cpu.alpha = weights  # weights fitted elsewhere are held on the reference's device
+        self.assertEqual(on_cpu.alpha.device.type, "cpu")
 
 
 class TestCalibrate(SeededTestCase):
@@ -609,30 +625,38 @@ class TestCalibrate(SeededTestCase):
         cls.train = mixture(2048)
         cls.val = mixture(256)
         cls.x = mixture(1024)
-        cls.evaluator = Evaluator(cls.train, cls.val, cls.x, block_size=BS)
+        cls.evaluator = Evaluator(cls.x, block_size=BS)
+
+    def calibrate(self, **kwargs) -> Calibration:
+        """The class's evaluator calibrated on the class's calibration samples."""
+        return self.evaluator.calibrate(self.train, self.val, **kwargs)
 
     def test_rule_reproduced_by_hand_from_the_report(self):
         # the returned record is the rule's own input: the gate and the two weight levels
         # recompute from its pooled fourier weights, standard errors and floor exactly
         ev_ = self.evaluator
-        cal = ev_.calibrate()
+        cal = self.calibrate()
         self.assertIsInstance(cal, Calibration)
         self.assertEqual(cal.num_blocks, 64 + 8)  # train and val blocks, pooled
         self.assertEqual((cal.ratio, cal.test_blocks, cal.floor), (10.0, 32, 1e-3))
         for field in (cal.alpha, cal.fourier_weight, cal.se, cal.noise, cal.shares):
             self.assertEqual((tuple(field.shape), field.dtype), ((N,), torch.float64))
-        self.assertEqual((tuple(cal.resolved.shape), cal.resolved.dtype), ((N,), torch.bool))
-        # pooled fourier weights: the two splits' per-block uniform arms, concatenated
-        arms = torch.cat([ev_._reference("train")[1][1:], ev_._reference("val")[1][1:]], dim=1)
+        self.assertEqual((tuple(cal.measurable.shape), cal.measurable.dtype), ((N,), torch.bool))
+        # pooled fourier weights: the two samples' per-block uniform arms, concatenated
+        on_train, on_val = Evaluator(self.train, BS), Evaluator(self.val, BS)
+        arms = torch.cat(
+            [on_train.blocked({"u": UNIFORM}).scores[1:, 0], on_val.blocked({"u": UNIFORM}).scores[1:, 0]],
+            dim=1,
+        )
         self.assertTrue(torch.equal(cal.fourier_weight, arms.mean(dim=1)))
         self.assertTrue(torch.equal(cal.se, arms.std(dim=1) / math.sqrt(72)))
         # the floor: the first val-sized rows of train against the val blocks, per order, scaled
-        # to the test split's block count
-        per_block = ev_.blocked({"real": ev_.train[: ev_.val.shape[0]]}, "val").scores[1:, 0, :]
+        # to the reference's block count
+        per_block = on_val.blocked({"real": self.train[: self.val.shape[0]]}).scores[1:, 0, :]
         self.assertTrue(torch.equal(cal.noise, per_block.std(dim=1) / math.sqrt(32)))
         resolved = cal.fourier_weight - 3.0 * cal.se > 0
         gate = resolved & (cal.noise > 0) & (cal.fourier_weight >= 10.0 * cal.noise)
-        self.assertTrue(torch.equal(cal.resolved, gate))
+        self.assertTrue(torch.equal(cal.measurable, gate))
         m = int(gate.sum())
         self.assertTrue(0 < m < N)
         high, low = (1 - 1e-3) / m, 1e-3 / (N - m)
@@ -660,14 +684,14 @@ class TestCalibrate(SeededTestCase):
     def test_mixture_gate_follows_the_exact_spectrum(self):
         # f_k = 0.64^k at even orders and 0 at odd orders: the low even orders carry structure
         # well above the floor and are measurable, every odd order carries none and is not
-        cal = self.evaluator.calibrate()
-        self.assertTrue(bool(cal.resolved[1]) and bool(cal.resolved[3]))  # orders 2 and 4
-        self.assertFalse(bool(cal.resolved[0::2].any()))  # orders 1, 3, 5, ...
-        m = int(cal.resolved.sum())
-        on = cal.alpha[cal.resolved]
+        cal = self.calibrate()
+        self.assertTrue(bool(cal.measurable[1]) and bool(cal.measurable[3]))  # orders 2 and 4
+        self.assertFalse(bool(cal.measurable[0::2].any()))  # orders 1, 3, 5, ...
+        m = int(cal.measurable.sum())
+        on = cal.alpha[cal.measurable]
         torch.testing.assert_close(on, on[:1].expand_as(on), rtol=0, atol=1e-15)  # one level
         self.assertAlmostEqual(float(on[0]), (1 - cal.floor) / m, places=15)
-        off = cal.alpha[~cal.resolved]
+        off = cal.alpha[~cal.measurable]
         torch.testing.assert_close(off, off[:1].expand_as(off), rtol=0, atol=1e-15)
         self.assertAlmostEqual(float(off[0]), cal.floor / (N - m), places=15)
         self.assertGreater(float(on[0]), float(off[0]))
@@ -680,70 +704,79 @@ class TestCalibrate(SeededTestCase):
         # there, itself at most 1; its headline sits near the noise level, while fair bits (no
         # pairwise structure) read the full baseline
         ev_ = self.evaluator
-        cal = ev_.calibrate()
+        cal = self.calibrate()
         spurious = mixture_with_means(1024, p_plus=0.65)
-        blocked = ev_.blocked({"spurious": spurious, "fair": indep(1024)}, "test")
+        blocked = ev_.blocked({"spurious": spurious, "fair": indep(1024)})
         per_order = blocked.scores[1:]  # (N, 2, B)
-        rejected = ~cal.resolved
+        rejected = ~cal.measurable
         cost = torch.einsum("k,kb->b", cal.alpha[rejected], per_order[rejected, 0, :])
         self.assertLessEqual(float(cost.max()), 4 * cal.effective_floor + 1e-12)
         self.assertLessEqual(float(cost.mean()), cal.effective_floor)
         headline = blocked.scores[0].mean(dim=1)  # the alpha row, both models
-        baseline, _ = ev_.uniform_score("test")
+        baseline, _ = ev_.uniform_score()
         self.assertLess(float(headline[0] / baseline[0]), 0.05)  # spurious means: forgiven
         self.assertAlmostEqual(float(headline[1] / baseline[0]), 1.0, delta=0.1)  # fair bits
 
     def test_a_real_sample_reads_at_the_floor(self):
-        # real data of the test split's size against the test split: the headline is within a
+        # real data of the reference's size against the reference: the headline is within a
         # few standard errors of zero; the measurable orders are exactly those where that
         # floor is far below the data's weight, so a sample that misses them reads the baseline
         ev_ = self.evaluator
-        cal = ev_.calibrate()
-        scores, se = ev_.score(ev_.train[: ev_.test.shape[0]], "test")
+        cal = self.calibrate()
+        scores, se = ev_.score(self.train[: self.x.shape[0]])
         self.assertLess(abs(float(scores[0])), 6.0 * float(se[0]))
-        data, _ = ev_.uniform_score("test")
+        data, _ = ev_.uniform_score()
         self.assertGreater(float(data[0]), 10.0 * float(se[0]))
         self.assertTrue(
-            bool((cal.fourier_weight[cal.resolved] >= 10 * cal.noise[cal.resolved]).all())
+            bool((cal.fourier_weight[cal.measurable] >= 10 * cal.noise[cal.measurable]).all())
         )
 
-    def test_weights_depend_on_the_calibration_splits_alone(self):
-        # the same train and val with another test split of the same block count give bitwise
-        # the same weights, and a second call reproduces the first (the references are cached,
-        # the rule deterministic)
-        first = self.evaluator.calibrate().alpha
-        other = Evaluator(self.train, self.val, mixture(1024), block_size=BS)
-        self.assertTrue(torch.equal(other.calibrate().alpha, first))
-        self.assertTrue(torch.equal(self.evaluator.calibrate().alpha, first))
+    def test_weights_depend_on_the_calibration_samples_alone(self):
+        # the same train and val with another reference of the same block count give bitwise
+        # the same weights, and a second call reproduces the first (the rule is deterministic)
+        first = self.calibrate().alpha
+        other = Evaluator(mixture(1024), block_size=BS)
+        self.assertTrue(torch.equal(other.calibrate(self.train, self.val).alpha, first))
+        self.assertTrue(torch.equal(self.calibrate().alpha, first))
+        # the reference enters through its block count alone: a shorter one, told the block
+        # count the weights will score against, gives the same weights again
+        shorter = Evaluator(mixture(256), block_size=BS)
+        self.assertFalse(torch.equal(shorter.calibrate(self.train, self.val).noise,
+                                     self.calibrate().noise))
+        self.assertTrue(
+            torch.equal(shorter.calibrate(self.train, self.val, test_blocks=32).alpha, first)
+        )
+        # calibration samples are cast like every other sample
+        cast = other.calibrate(self.train.to(torch.int8), self.val.float()).alpha
+        self.assertTrue(torch.equal(cast, first))
 
     def test_ratio_and_test_blocks_dials(self):
         # a stricter ratio keeps no more orders; the floor scales as 1 / sqrt(test_blocks), so
         # a test split four times as long halves it and can only widen the measurable set
-        ev_ = self.evaluator
-        counts = [int(ev_.calibrate(ratio=r).resolved.sum()) for r in (1.0, 10.0, 100.0)]
+        counts = [int(self.calibrate(ratio=r).measurable.sum()) for r in (1.0, 10.0, 100.0)]
         self.assertEqual(counts, sorted(counts, reverse=True))
-        base = ev_.calibrate(test_blocks=32)
-        longer = ev_.calibrate(test_blocks=128)
+        base = self.calibrate(test_blocks=32)
+        longer = self.calibrate(test_blocks=128)
         torch.testing.assert_close(longer.noise * 2.0, base.noise, rtol=1e-12, atol=0)
-        self.assertGreaterEqual(int(longer.resolved.sum()), int(base.resolved.sum()))
+        self.assertGreaterEqual(int(longer.measurable.sum()), int(base.measurable.sum()))
         with self.assertWarnsRegex(RuntimeWarning, "no order is measurable"):
-            flat = ev_.calibrate(ratio=1e12)
+            flat = self.calibrate(ratio=1e12)
         torch.testing.assert_close(
             flat.alpha, torch.full((N,), 1.0 / N, dtype=torch.float64), rtol=0, atol=1e-15
         )
         self.assertEqual(flat.effective_floor, 1.0)
 
     def test_eps_sets_the_floor(self):
-        cal = self.evaluator.calibrate(eps=0.1)
+        cal = self.calibrate(eps=0.1)
         self.assertEqual((cal.floor, cal.effective_floor), (0.1, 0.1))
-        self.assertAlmostEqual(float(cal.alpha[~cal.resolved].sum()), 0.1, places=12)
-        self.assertAlmostEqual(float(cal.alpha[cal.resolved].sum()), 0.9, places=12)
+        self.assertAlmostEqual(float(cal.alpha[~cal.measurable].sum()), 0.1, places=12)
+        self.assertAlmostEqual(float(cal.alpha[cal.measurable].sum()), 0.9, places=12)
         self.assertGreaterEqual(float(cal.alpha.min()), 0.1 / N)
         # eps moves no gate
-        self.assertTrue(torch.equal(cal.resolved, self.evaluator.calibrate().resolved))
+        self.assertTrue(torch.equal(cal.measurable, self.calibrate().measurable))
 
     def test_validation_leaves_the_weights_untouched(self):
-        ev_ = Evaluator(self.train, self.val, self.x, block_size=BS)
+        ev_ = Evaluator(self.x, block_size=BS)
         for kwargs in (
             {"ratio": -0.5},
             {"ratio": 0.0},
@@ -755,12 +788,19 @@ class TestCalibrate(SeededTestCase):
             {"test_blocks": 0},
         ):
             with self.assertRaises(ValueError, msg=str(kwargs)):
-                ev_.calibrate(**kwargs)
+                ev_.calibrate(self.train, self.val, **kwargs)
+        with self.assertRaisesRegex(ValueError, "train has 256 rows but val has 512"):
+            ev_.calibrate(mixture(256), mixture(512))
+        # the calibration samples are blocked like the reference
+        with self.assertRaisesRegex(ValueError, "too few blocks: val"):
+            ev_.calibrate(self.train, self.val[:64])
+        with self.assertRaisesRegex(ValueError, "train has 2000 rows, not a whole number"):
+            ev_.calibrate(self.train[:2000], self.val)
+        with self.assertRaisesRegex(ValueError, "val must have dim=24 columns"):
+            ev_.calibrate(self.train, self.val[:, :-1])
+        with self.assertRaisesRegex(ValueError, "train must be spins"):
+            ev_.calibrate(torch.zeros((2048, N), dtype=torch.float64), self.val)
         self.assertIsNone(ev_.alpha)
-        short = Evaluator(mixture(256), mixture(512), self.x, block_size=BS)  # train < val
-        with self.assertRaises(ValueError):
-            short.calibrate()
-        self.assertIsNone(short.alpha)
 
     def test_nothing_resolved_falls_back_to_flat_with_a_warning(self):
         # every block a full enumeration of {-1, +1}^6: the within-block score of every order
@@ -776,10 +816,10 @@ class TestCalibrate(SeededTestCase):
         def enumerations(blocks: int) -> torch.Tensor:
             return torch.cat([states[torch.randperm(1 << n)] for _ in range(blocks)])
 
-        ev_ = Evaluator(enumerations(8), enumerations(8), enumerations(8), block_size=1 << n)
+        ev_ = Evaluator(enumerations(8), block_size=1 << n)
         with self.assertWarnsRegex(RuntimeWarning, "no order is measurable"):
-            cal = ev_.calibrate()
-        self.assertFalse(bool(cal.resolved.any()))
+            cal = ev_.calibrate(enumerations(8), enumerations(8))
+        self.assertFalse(bool(cal.measurable.any()))
         torch.testing.assert_close(
             cal.fourier_weight, torch.full((n,), -1.0 / 63, dtype=torch.float64), rtol=0, atol=1e-14
         )
@@ -793,45 +833,41 @@ class TestCalibrate(SeededTestCase):
 
 
 class TestLoss(SeededTestCase):
-    """``compute_loss``: the histogram estimator at hard spins, a smooth extension at soft ones."""
+    """The differentiable loss with an evaluator's kernel weights: the evaluator's histogram
+    estimator at hard spins. (``tests/test_functional.py`` tests the loss on its own.)"""
 
     @classmethod
     def setUpClass(cls):
         cls.x = mixture(1024)
-        cls.evaluator = Evaluator(mixture(2048), mixture(256), cls.x, block_size=BS)
+        cls.train = mixture(2048)
+        cls.evaluator = Evaluator(cls.x, block_size=BS)
 
     def test_hard_spins_reproduce_the_histogram_estimator(self):
         # single block: the plain U-statistic over all pairs; block_size: the blocked paired
-        # estimator; both equal blocked_scores on the same rows to rounding, profile by profile.
-        # The loss runs in the batch's dtype: a float32 evaluator reads the same numbers to
-        # float32 rounding, an integer batch is refused rather than cast, and a batch in another
-        # dtype than the reference fails inside torch
+        # estimator; both equal blocked_scores on the same rows to rounding, profile by profile,
+        # and a batch scored against a reference of its own size by an evaluator
         ev_ = self.evaluator
-        y, xb = mixture(256), ev_.train[:256]
-        loss = ev_.compute_loss(y, None, x=xb)
+        y, xb = mixture(256), self.train[:256]
+        loss = maximum_mean_discrepancy_loss(y, xb)
         self.assertEqual((tuple(loss.shape), loss.dtype), ((N + 1,), torch.float64))
         single = blocked_scores(xb, {"y": y}, 1, ev_.profiles).scores[:, 0, 0]
         torch.testing.assert_close(loss, single, rtol=0, atol=1e-8)
-        blocked = ev_.compute_loss(y, 32, x=xb)
+        blocked = maximum_mean_discrepancy_loss(y, xb, block_size=32)
         eight = blocked_scores(xb, {"y": y}, 8, ev_.profiles).scores[:, 0, :].mean(1)
         torch.testing.assert_close(blocked, eight, rtol=0, atol=1e-8)
+        torch.testing.assert_close(blocked, Evaluator(xb, BS).score(y)[0], rtol=0, atol=1e-8)
         self.assertFalse(loss.requires_grad)  # no autograd history in, none out
-        ev32 = Evaluator(ev_.train.float(), ev_.val.float(), self.x.float(), BS)
-        loss32 = ev32.compute_loss(y.float(), 32, x=xb.float())
+        loss32 = maximum_mean_discrepancy_loss(y.float(), xb.float(), block_size=32)
         self.assertEqual(loss32.dtype, torch.float32)
         torch.testing.assert_close(loss32.double(), blocked, rtol=1e-4, atol=1e-5)
-        with self.assertRaisesRegex(ValueError, "floating dtype"):
-            ev_.compute_loss(y.to(torch.int8), 32, x=xb)
-        with self.assertRaises(RuntimeError):
-            ev_.compute_loss(y.float(), 32, x=xb)
 
     def test_alpha_row_is_profile_zero_of_the_loss(self):
-        # with kernel weights held, loss[0] is alpha @ loss[1:] and equals the direct estimate of
-        # the alpha row; without them, loss[0] is the Gaussian kernel's U-statistic computed
-        # straight from the Grams
-        ev_ = Evaluator(self.evaluator.train, self.evaluator.val, self.x, BS)
-        y, xb = mixture(256), ev_.train[:256]
-        loss = ev_.compute_loss(y, 64, x=xb)
+        # with the kernel weights an evaluator holds, loss[0] is alpha @ loss[1:] and equals
+        # the evaluator's estimate of the alpha row; without them, loss[0] is the Gaussian
+        # kernel's U-statistic computed straight from the Grams
+        ev_ = Evaluator(self.x, BS)
+        y, xb = mixture(256), self.train[:256]
+        loss = maximum_mean_discrepancy_loss(y, xb, block_size=64)
         sigma = math.sqrt(N)
 
         def gaussian_mean(a: torch.Tensor, b: torch.Tensor, within: bool) -> torch.Tensor:
@@ -850,71 +886,29 @@ class TestLoss(SeededTestCase):
             ]
         ).mean()
         torch.testing.assert_close(loss[0], direct, rtol=1e-10, atol=1e-12)
-        alpha = torch.rand(N, dtype=torch.float64) + 0.1
-        ev_.alpha = alpha
-        loss_a = ev_.compute_loss(y, 64, x=xb)
+        ev_.alpha = torch.rand(N, dtype=torch.float64) + 0.1
+        loss_a = maximum_mean_discrepancy_loss(y, xb, alpha=ev_.alpha, block_size=64)
         torch.testing.assert_close(loss_a[0], ev_.alpha @ loss_a[1:], rtol=1e-12, atol=1e-14)
         torch.testing.assert_close(loss_a[1:], loss[1:], rtol=0, atol=0)  # orders untouched
         row = blocked_scores(xb, {"y": y}, 4, ev_.profiles).scores[0, 0, :].mean()
         torch.testing.assert_close(loss_a[0], row, rtol=0, atol=1e-9)
 
-    def test_soft_spins_are_differentiable(self):
-        # a tanh output in (-1, 1) gets a finite per-profile loss with finite gradients; a
-        # float64 batch gradchecks end to end through the Grams, the sweep, and the Gaussian
-        ev_ = self.evaluator
+    def test_calibrated_weights_train_a_soft_batch(self):
+        # the weights a calibration fits are the alpha of the loss: a tanh output in (-1, 1)
+        # gets a finite per-profile loss with finite gradients under the calibrated headline
+        ev_ = Evaluator(self.x, BS)
+        calibration = ev_.calibrate(self.train, mixture(256))
         soft = torch.tanh(torch.randn(64, N, dtype=torch.float64)).requires_grad_()
-        loss = ev_.compute_loss(soft, 32)
+        loss = maximum_mean_discrepancy_loss(
+            soft, self.train[:64], alpha=calibration.alpha, block_size=32
+        )
         self.assertEqual((tuple(loss.shape), loss.dtype), ((N + 1,), torch.float64))
         self.assertTrue(loss.requires_grad)
         self.assertTrue(bool(torch.isfinite(loss).all()))
-        loss[2].backward()
+        loss[0].backward()
         self.assertEqual(tuple(soft.grad.shape), (64, N))
         self.assertTrue(bool(torch.isfinite(soft.grad).all()))
         self.assertGreater(float(soft.grad.abs().max()), 0.0)
-        soft64 = torch.tanh(torch.randn(12, N, dtype=torch.float64)).requires_grad_()
-        self.assertTrue(
-            torch.autograd.gradcheck(
-                lambda t: ev_.compute_loss(t, 6, x=ev_.train[:12]), (soft64,), eps=1e-6, atol=1e-6
-            )
-        )
-        # a hard batch with autograd history gets a gradient too: the kernels are smooth in
-        # the Gram, so the loss is differentiable at the corners of the cube
-        hard = self.x[:64].clone().requires_grad_()
-        ev_.compute_loss(hard, 32)[0].backward()
-        self.assertTrue(bool(torch.isfinite(hard.grad).all()))
-
-    def test_reference_draw_blocks_and_errors(self):
-        ev_ = self.evaluator
-        batch = mixture(64)
-        # the default reference is a fresh draw of the split's rows: two calls differ, a given
-        # x makes the call deterministic, and any split serves
-        first, second = ev_.compute_loss(batch), ev_.compute_loss(batch)
-        self.assertEqual(tuple(first.shape), (N + 1,))
-        self.assertFalse(torch.equal(first, second))
-        fixed = ev_.compute_loss(batch, 16, x=ev_.val[:64])
-        self.assertTrue(torch.equal(fixed, ev_.compute_loss(batch, 16, x=ev_.val[:64])))
-        self.assertEqual(tuple(ev_.compute_loss(batch, split="val").shape), (N + 1,))
-        with self.assertRaisesRegex(ValueError, "pass x"):
-            ev_.compute_loss(mixture(512), split="val")  # 512 > val's 256 rows
-        with self.assertRaisesRegex(ValueError, "split must be one of"):
-            ev_.compute_loss(batch, split="holdout")
-        for bad in (7, 1, 0):
-            with self.assertRaisesRegex(ValueError, "block_size", msg=repr(bad)):
-                ev_.compute_loss(batch, bad)
-        with self.assertRaisesRegex(ValueError, r"soft spins in \[-1, 1\]"):
-            ev_.compute_loss(batch * 1.5)
-        nan = batch.clone()
-        nan[3, 3] = math.nan
-        with self.assertRaisesRegex(ValueError, "finite"):
-            ev_.compute_loss(nan)
-        with self.assertRaisesRegex(ValueError, "xquery must be"):
-            ev_.compute_loss(batch[:, :-1])
-        with self.assertRaisesRegex(ValueError, "xquery must be"):
-            ev_.compute_loss(batch[:1])
-        with self.assertRaisesRegex(ValueError, "generated batch's shape"):
-            ev_.compute_loss(batch, x=ev_.train[:32])
-        with self.assertRaisesRegex(ValueError, "x must be spins"):
-            ev_.compute_loss(batch, x=torch.zeros((64, N), dtype=torch.float64))
 
 
 class TestBatteryIndependence(SeededTestCase):
@@ -954,26 +948,23 @@ class TestBatteryIndependence(SeededTestCase):
 class _StubEvaluator:
     """The four things ``plot_fourier_weights`` reads off an evaluator, with chosen numbers."""
 
+    num_blocks = 8
+
     def __init__(self, dim: int, reference: torch.Tensor, reference_se: torch.Tensor) -> None:
         self.dim = dim
-        self._reference = (reference, reference_se)
+        self.reference = torch.zeros((16, dim))
+        self._uniform = (reference, reference_se)
 
-    def uniform_score(self, split: str) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._reference
-
-    def split(self, name: str) -> torch.Tensor:
-        return torch.zeros((16, self.dim))
-
-    def num_blocks(self, name: str) -> int:
-        return 8
+    def uniform_score(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._uniform
 
 
 @unittest.skipUnless(PathCollection is not None, "matplotlib not available")
 class TestVisualize(SeededTestCase):
     def test_plot_fourier_weights_smoke(self):
         x = mixture(512)
-        ev_ = Evaluator(mixture(256), mixture(256), x, BS)
-        results = {"a": ev_.score(mixture(512, 0.16), "test"), "b": ev_.score(indep(512), "test")}
+        ev_ = Evaluator(x, BS)
+        results = {"a": ev_.score(mixture(512, 0.16)), "b": ev_.score(indep(512))}
         fig = plot_fourier_weights(ev_, results)
         (ax,) = fig.axes
         labels = [ln.get_label() for ln in ax.lines]
@@ -981,23 +972,21 @@ class TestVisualize(SeededTestCase):
             self.assertIn(series, labels)
         self.assertEqual(ax.get_yscale(), "symlog")
         self.assertEqual(len(ax.get_legend().get_texts()), 3)
-        self.assertIn("test split", fig.get_supxlabel())
+        self.assertIn("a reference of 512 rows in B=16 blocks", fig.get_supxlabel())
         # no models: the reference alone
         alone = plot_fourier_weights(ev_, {})
         (ax2,) = alone.axes
         series = [ln.get_label() for ln in ax2.lines if not ln.get_label().startswith("_")]
         self.assertEqual(series, ["data vs uniform"])  # error-bar segments carry no label
-        # max_order truncates the x axis to the orders kept; another split has its own reference
+        # max_order truncates the x axis to the orders kept
         cut = plot_fourier_weights(ev_, results, max_order=6)
         (line,) = [ln for ln in cut.axes[0].lines if ln.get_label() == "data vs uniform"]
         self.assertLessEqual(float(np.max(line.get_xdata())), 6.0)
-        on_val = plot_fourier_weights(ev_, {"v": ev_.score(mixture(256), "val")}, "val")
-        self.assertIn("val split", on_val.get_supxlabel())
         with tempfile.TemporaryDirectory() as td:
             out = pathlib.Path(td) / "fw.png"
             fig.savefig(out)
             self.assertGreater(out.stat().st_size, 10_000)
-        # errors: too many models, a malformed result, no order kept, an unknown split
+        # errors: too many models, a malformed result, no order kept
         five = {f"m{i}": results["a"] for i in range(5)}
         with self.assertRaisesRegex(ValueError, "at most 4"):
             plot_fourier_weights(ev_, five)
@@ -1005,8 +994,6 @@ class TestVisualize(SeededTestCase):
             plot_fourier_weights(ev_, {"bad": (results["a"][0][:5], results["a"][1][:5])})
         with self.assertRaisesRegex(ValueError, "max_order"):
             plot_fourier_weights(ev_, results, max_order=0)
-        with self.assertRaisesRegex(ValueError, "split must be one of"):
-            plot_fourier_weights(ev_, results, "holdout")
 
     def test_negative_estimates_drawn_on_symlog_axis(self):
         # unbiased estimates can be <= 0, which a log axis cannot place; the axis is symmetric

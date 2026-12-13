@@ -49,10 +49,15 @@ class GraphIndex(torch.nn.Module):
             edge is a self-loop, or an edge is duplicated (in either orientation).
 
     The module also evaluates the Ising :meth:`energy`, :meth:`effective_field` and
-    :meth:`excitation_energies` of spins under biases that are given explicitly, for a single
-    model or a batch of models on the graph, and checks such biases and spins against the graph
-    with :meth:`validate_biases` and :meth:`validate_spins`. Subclasses that own parameters, such
-    as the Boltzmann machine, wrap these methods with their own biases.
+    :meth:`excitation_energies` of spins, for a single model or a batch of models on the graph,
+    and checks biases and spins against the graph with :meth:`validate_biases` and
+    :meth:`validate_spins`. Everywhere in the package the biases are the arguments ``linear`` and
+    ``quadratic``, and biases that are left out are the module's own: a module that holds
+    ``linear`` and ``quadratic`` tensors, as the Boltzmann machine holds its parameters, is a
+    model, and ``model.energy(x)`` reads like ``graph.energy(x, linear, quadratic)``. A module
+    without biases of its own, such as this class or an
+    :class:`~dwave.plugins.torch.nn.Ising` layer, raises :class:`TypeError` when they are left
+    out.
 
     Attributes:
         nodes (tuple[Hashable, ...]): The nodes, in index order.
@@ -130,25 +135,44 @@ class GraphIndex(torch.nn.Module):
 
     # ------------------------------------------------------------------ coupling matrices --------
 
-    def quadratic_matrix(self, quadratic: torch.Tensor) -> torch.Tensor:
+    def _own(self, name: str) -> torch.Tensor:
+        """The module's own ``linear`` or ``quadratic`` biases, which stand in for an argument
+        that was left out.
+
+        Raises:
+            TypeError: If the module holds no such biases.
+        """
+        biases = getattr(self, name, None)
+        if not isinstance(biases, torch.Tensor):
+            raise TypeError(
+                f"{type(self).__name__} holds no {name} biases of its own: pass `{name}`."
+            )
+        return biases
+
+    def quadratic_matrix(self, quadratic: torch.Tensor | None = None) -> torch.Tensor:
         """The symmetric coupling matrix of per-edge quadratic biases, holding the bias of every
         edge at both of its positions, so that row ``k`` holds the couplings of node ``k`` to
         every other node.
 
         This is the single place where a dense matrix is made from the per-edge biases; callers
         build it right before a matrix product and let it go afterwards.
+        :meth:`quadratic_from_matrix` is its inverse.
 
         Args:
-            quadratic (torch.Tensor): Quadratic biases of the edges, of shape ``(..., n_edges)``
-                and in the order of :attr:`edges`.
+            quadratic (torch.Tensor, optional): Quadratic biases of the edges, of shape
+                ``(..., n_edges)`` and in the order of :attr:`edges`. Defaults to ``None``, the
+                module's own.
 
         Raises:
+            TypeError: If ``quadratic`` is left out and the module holds no biases of its own.
             ValueError: If the trailing dimension of ``quadratic`` is not the number of edges.
 
         Returns:
             torch.Tensor: A symmetric tensor of shape ``(..., n_nodes, n_nodes)`` with zero
             diagonal.
         """
+        if quadratic is None:
+            quadratic = self._own("quadratic")
         if quadratic.shape[-1] != self.n_edges:
             raise ValueError(
                 f"Expected {self.n_edges} edge biases, got {quadratic.shape[-1]}."
@@ -157,6 +181,34 @@ class GraphIndex(torch.nn.Module):
         matrix[..., self.edge_idx_i, self.edge_idx_j] = quadratic
         matrix[..., self.edge_idx_j, self.edge_idx_i] = quadratic
         return matrix
+
+    def quadratic_from_matrix(self, matrix: torch.Tensor) -> torch.Tensor:
+        """The per-edge quadratic biases held by coupling matrices: the inverse of
+        :meth:`quadratic_matrix`.
+
+        The bias of the edge between nodes ``i < j`` (by index) is read at ``matrix[..., i, j]``,
+        the upper triangle, so a symmetric matrix that holds every coupling at both of its
+        positions and an upper-triangular matrix that holds it once give the same biases. Entries
+        of pairs that are not edges of the graph are not read: a matrix of couplings between all
+        pairs, such as an estimate that knows no graph, is restricted to the graph.
+
+        Args:
+            matrix (torch.Tensor): Couplings of shape ``(..., n_nodes, n_nodes)``, indexed in the
+                order of :attr:`nodes`.
+
+        Raises:
+            ValueError: If the trailing dimensions of ``matrix`` are not the number of nodes.
+
+        Returns:
+            torch.Tensor: Quadratic biases of shape ``(..., n_edges)``, in the order of
+            :attr:`edges`.
+        """
+        if matrix.ndim < 2 or tuple(matrix.shape[-2:]) != (self.n_nodes, self.n_nodes):
+            raise ValueError(
+                f"Expected couplings of shape (..., {self.n_nodes}, {self.n_nodes}), got "
+                f"{tuple(matrix.shape)}."
+            )
+        return matrix[..., self.edge_idx_i, self.edge_idx_j]
 
     # ------------------------------------------------------------------ Ising energies -----------
 
@@ -178,10 +230,12 @@ class GraphIndex(torch.nn.Module):
         return torch.cat([x, x[..., self.edge_idx_i] * x[..., self.edge_idx_j]], -1)
 
     def energy(
-        self, x: torch.Tensor, linear: torch.Tensor, quadratic: torch.Tensor
+        self,
+        x: torch.Tensor,
+        linear: torch.Tensor | None = None,
+        quadratic: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        r"""Energies :math:`\sum_i h_i s_i + \sum_{(i, j)} J_{ij} s_i s_j` of spins under given
-        biases.
+        r"""Energies :math:`\sum_i h_i s_i + \sum_{(i, j)} J_{ij} s_i s_j` of spins.
 
         The biases define one Ising model or a batch of them. Unbatched biases, of shapes
         ``(n_nodes,)`` and ``(n_edges,)``, apply to spins of any shape ``(..., n_nodes)``. Batched
@@ -192,17 +246,23 @@ class GraphIndex(torch.nn.Module):
 
         Args:
             x (torch.Tensor): Spins.
-            linear (torch.Tensor): Linear biases.
-            quadratic (torch.Tensor): Quadratic biases of the edges, in the order of
-                :attr:`edges`.
+            linear (torch.Tensor, optional): Linear biases. Defaults to ``None``, the module's
+                own.
+            quadratic (torch.Tensor, optional): Quadratic biases of the edges, in the order of
+                :attr:`edges`. Defaults to ``None``, the module's own.
 
         Raises:
+            TypeError: If biases are left out and the module holds none of its own.
             ValueError: If ``linear`` does not hold one bias per node, ``quadratic`` does not hold
                 one bias per edge, or the two are not batched alike.
 
         Returns:
             torch.Tensor: Energies of shape ``x.shape[:-1]``.
         """
+        if linear is None:
+            linear = self._own("linear")
+        if quadratic is None:
+            quadratic = self._own("quadratic")
         self._check_linear(linear, quadratic.shape[:-1])
         # x: (*batch, M, n_nodes) for batched biases, with the sample dimension inserted when
         # the spins hold one configuration per model, or (..., n_nodes) for unbatched biases;
@@ -217,25 +277,29 @@ class GraphIndex(torch.nn.Module):
         self,
         x: torch.Tensor,
         *,
-        linear: torch.Tensor,
+        linear: torch.Tensor | None = None,
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
         quadratic_matrix: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes under given biases.
+        r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes.
 
         The effective field of node :math:`k` is the derivative of the energy with respect to
         :math:`s_k`; the conditional distribution of :math:`s_k` given all other spins is
         :math:`P(s_k = \pm 1) = \sigma(\mp 2 h^{\text{eff}}_k)`. Entries of ``x`` that are
-        ``torch.nan`` denote unknown spins and contribute nothing to the fields. Biases are batched
-        as in :meth:`energy`.
+        ``torch.nan`` denote unknown spins and contribute nothing to the fields, which makes the
+        method suitable both for block-Gibbs sampling (all spins known) and for conditioning
+        hidden units on visible units (hidden entries ``torch.nan``). Biases are batched as in
+        :meth:`energy`.
 
         Args:
             x (torch.Tensor): Spins of shape ``(..., n_nodes)``; ``torch.nan`` marks unknown spins.
-            linear (torch.Tensor): Linear biases.
+            linear (torch.Tensor, optional): Linear biases. Defaults to ``None``, the module's
+                own.
             quadratic (torch.Tensor, optional): Quadratic biases of the edges, in the order of
                 :attr:`edges`, evaluated by two scatters over the edges, which touch every
-                (configuration, edge) pair once. Required unless ``quadratic_matrix`` is given.
+                (configuration, edge) pair once. Defaults to ``None``: unless
+                ``quadratic_matrix`` is given, the module's own, evaluated by the dense product.
             idx (torch.Tensor, optional): Indices of the nodes whose fields are returned. If
                 ``None``, the fields of all nodes are returned. Defaults to ``None``.
             quadratic_matrix (torch.Tensor, optional): The :meth:`quadratic_matrix` of the
@@ -246,20 +310,25 @@ class GraphIndex(torch.nn.Module):
                 it. Defaults to ``None``.
 
         Raises:
-            ValueError: If neither or both of ``quadratic`` and ``quadratic_matrix`` are given,
-                ``quadratic`` does not hold one bias per edge, ``linear`` does not hold one bias
-                per node, or the biases are not batched alike.
+            TypeError: If biases are left out and the module holds none of its own.
+            ValueError: If both ``quadratic`` and ``quadratic_matrix`` are given, ``quadratic``
+                does not hold one bias per edge, ``linear`` does not hold one bias per node, or
+                the biases are not batched alike, e.g. a batch of ``linear`` biases with the
+                module's single set of quadratic biases.
 
         Returns:
             torch.Tensor: Effective fields of shape ``(..., n_nodes)`` or ``(..., len(idx))``.
         """
+        if linear is None:
+            linear = self._own("linear")
         if quadratic_matrix is not None:
             if quadratic is not None:
                 raise ValueError("Give either `quadratic` or `quadratic_matrix`, not both.")
             self._check_linear(linear, quadratic_matrix.shape[:-2])
+        elif quadratic is None:
+            quadratic_matrix = self.quadratic_matrix()
+            self._check_linear(linear, quadratic_matrix.shape[:-2])
         else:
-            if quadratic is None:
-                raise ValueError("Either `quadratic` or `quadratic_matrix` is required.")
             self.validate_biases(linear, quadratic)
 
         x, squeeze = self._align_shapes(x, linear)
@@ -295,7 +364,7 @@ class GraphIndex(torch.nn.Module):
         self,
         x: torch.Tensor,
         *,
-        linear: torch.Tensor,
+        linear: torch.Tensor | None = None,
         quadratic: torch.Tensor | None = None,
         idx: torch.Tensor | None = None,
         quadratic_matrix: torch.Tensor | None = None,

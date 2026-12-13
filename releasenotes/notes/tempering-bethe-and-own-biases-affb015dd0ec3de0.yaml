@@ -1,0 +1,90 @@
+---
+features:
+  - |
+    ``GraphRestrictedBoltzmannMachine.free_energy(x, beta=1.0)`` is the energy of observations
+    of the visible units with the hidden units summed out in closed form,
+    ``-log sum_u exp(-beta E(v, u))``, for models whose hidden units are not adjacent (new
+    attribute ``connected_visible`` beside ``connected_hidden``). It is differentiable in the
+    biases and the observations; minus the free energy is the log probability of an observation
+    up to the logarithm of the partition function. ``quasi_objective`` accepts observations of
+    the visible units in place of complete configurations, for the data and for the samples of
+    the model, and scores them by their free energies: ``model.quasi_objective(x,
+    sampler.sample())`` is the exact positive phase of a restricted Boltzmann machine in one
+    call, and observations drawn from the model give its negative phase at a lower variance than
+    their complete configurations.
+  - |
+    New ``dwave.plugins.torch.samplers.ParallelTemperingSampler``, a ``BlockSampler`` whose
+    persistent chains are replicas at a ladder of inverse temperatures (``betas``, by default
+    ``tempering_ladder()``) on the path from an independent base model (``base``, by default the
+    uniform distribution) to the model, and exchange states between neighbouring temperatures.
+    ``sample(sweeps=1)`` advances the replicas under the current biases of the model, so the
+    sampler follows a model that is being trained, and returns the chains at unit inverse
+    temperature; the chains of all replicas are the buffer ``state``. Conditional sampling and
+    ``sample_biases`` take ``sweeps`` as well. Hidden units that are not
+    adjacent are summed out of the exchanges, which are then accepted more often; models whose
+    hidden units are adjacent, and fully visible models, exchange complete configurations.
+    ``swap_rates`` and ``round_trips`` report whether the ladder works, and
+    ``reset_statistics`` starts them anew.
+  - |
+    New ``dwave.plugins.torch.samplers.annealed_importance_sampling(model, betas, base,
+    num_chains=num_chains)``, which estimates the logarithm of the partition function of a
+    Boltzmann machine along the same path and returns it with the logarithms of the importance
+    weights (``PartitionEstimate``). With it, the log likelihood of observations is
+    ``-model.free_energy(x) - estimate.log_partition`` for the models whose hidden units
+    ``free_energy`` sums out. See ``examples/parallel_tempering.py``.
+  - |
+    New module ``dwave.plugins.torch.bethe``: the Bethe inverse, a closed-form estimate of the
+    biases of an Ising model on a graph from the means and the covariances of spins, exact on
+    the moments of a model whose graph is a tree. ``fit_bethe(graph, spins, smoothing=None)``
+    reads it off data and ``bethe_inverse(graph, mean, covariance, smoothing=0.0)`` off given
+    moments; both return a ``BetheFit`` holding the per-node and per-edge biases and the edges
+    whose estimate is a bound. ``GraphRestrictedBoltzmannMachine.fit_bethe(spins)`` fits a fully
+    visible model in place, for example as the start of a fit that iterates.
+  - |
+    Functions that take the biases of an Ising model take the graph module first and the biases
+    as the arguments ``linear`` and ``quadratic``, which default to the module's own:
+    a model is passed alone, as in ``fit_inverse_temperature(model, spins)``,
+    ``negative_log_pseudolikelihood(model, spins)``, ``expectation(model, spins, statistic)``,
+    ``to_bqm(model)`` and ``model.energy(x)``, and the biases of another model on the same graph
+    are passed beside the graph. A module without biases of its own, such as ``GraphIndex`` or
+    an ``Ising`` layer, raises ``TypeError`` when they are left out.
+  - |
+    ``GraphRestrictedBoltzmannMachine`` takes its biases as tensors as well as mappings:
+    ``linear`` and ``quadratic`` of the constructor, ``set_linear`` and ``set_quadratic`` accept
+    a tensor of one bias per node or per edge, in their order. ``quadratic_from_matrix`` reads
+    the per-edge biases off a matrix of couplings between the nodes, and an infinite
+    ``init_temperature`` initializes every bias to zero.
+  - |
+    ``dwave.plugins.torch.nn.functional.straight_through_spins`` rounds soft spins to spins in
+    the forward pass and passes the gradient straight through, the deterministic counterpart of
+    ``gumbel_spins``.
+  - |
+    ``DimodSampler.sample``, ``complete`` and ``sample_biases`` pass keyword arguments on to the
+    wrapped dimod sampler for the call, where they take precedence over ``sample_kwargs``, e.g.
+    ``sampler.sample(num_reads=1000)``.
+  - |
+    ``DichotomizedGaussian.sample`` keeps the Cholesky factor of its correlation matrix for as
+    long as the matrix does not change, instead of computing it at every call.
+  - |
+    Samples reach the kernel scores as a sampler returns them. An ``Evaluator`` casts the samples
+    it scores, its calibration samples and its kernel weights to the dtype of its reference and
+    moves them to its device. ``maximum_mean_discrepancy_loss``, ``MaximumMeanDiscrepancyLoss``
+    and ``SquaredMMD`` compute in the wider of the dtypes of their two samples and cast the
+    kernel weights, so the ``torch.float32`` samples of a sampler meet data, or the weights an
+    evaluator calibrated, in ``torch.float64`` without a dtype error.
+upgrade:
+  - |
+    ``pseudo_kl_divergence_loss`` takes the Boltzmann machine first, like every other function of
+    a model: ``pseudo_kl_divergence_loss(spins, logits, samples, boltzmann_machine)`` becomes
+    ``pseudo_kl_divergence_loss(boltzmann_machine, spins, logits, samples)``. Calls by keyword
+    are unaffected, and a tensor in the place of the model raises ``TypeError``.
+fixes:
+  - |
+    ``BlockSampler`` holds a copy of ``initial_states``. Given a ``torch.float32`` tensor on the
+    device of the model, it used to adopt the tensor itself as its persistent chains, so that
+    sampling updated the caller's tensor in place, for example a batch of data that chains were
+    started from.
+  - |
+    ``DimodSampler.sample`` returns the reads in the dtype of the model's parameters instead of
+    always in ``torch.float32``, so the reads of a model in double precision enter its
+    ``quasi_objective`` as they are; ``sample_biases`` returns them in the dtype of the biases.

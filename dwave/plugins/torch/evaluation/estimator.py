@@ -34,8 +34,8 @@ mantissa, and a mismatched tensor fails inside torch.
 Public units: :func:`validate_spin_matrix`, :data:`UNIFORM` (the :class:`Uniform` marker for the
 analytic uniform distribution, scored without a sample), :class:`BlockedScores`, and
 :func:`blocked_scores`. The :class:`~dwave.plugins.torch.evaluation.Evaluator` wraps these with
-cached reference histograms and three held-out splits; ``docs/evaluation.md`` carries
-definitions, preconditions, and references.
+a reference sample whose histograms it caches, and casts the samples it scores to the
+reference's dtype; ``docs/evaluation.md`` carries definitions, preconditions, and references.
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ class Uniform:
     :func:`~dwave.plugins.torch.kernels.uniform_kernel_mean` of the profile, so the per-block
     score is the within-block reference mean minus that constant, with no cross term and no
     cross-term noise. At the order-``k`` row this is the reference's Fourier weight at order
-    ``k``, the most a model can miss there.
+    ``k``, what a model without structure at that order scores there.
     """
 
     __slots__ = ()

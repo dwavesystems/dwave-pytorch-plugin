@@ -26,10 +26,11 @@
 
 from __future__ import annotations
 
-from typing import Hashable, Iterable
+from typing import Hashable, Iterable, Mapping
 
 import torch
 
+from dwave.plugins.torch.bethe import BetheFit, fit_bethe
 from dwave.plugins.torch.graph import GraphIndex
 from dwave.plugins.torch.pseudolikelihood import (
     PseudolikelihoodFit,
@@ -38,6 +39,12 @@ from dwave.plugins.torch.pseudolikelihood import (
 )
 
 __all__ = ["GraphRestrictedBoltzmannMachine"]
+
+
+def _log_two_cosh(x: torch.Tensor) -> torch.Tensor:
+    """``log(2 cosh x)`` without overflow, as ``|x| + log(1 + exp(-2 |x|))``."""
+    magnitude = x.abs()
+    return magnitude + torch.log1p(torch.exp(-2.0 * magnitude))
 
 
 class GraphRestrictedBoltzmannMachine(GraphIndex):
@@ -50,6 +57,19 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
 
         E(s) = \sum_{i} h_i s_i + \sum_{(i, j) \in \mathcal{E}} J_{ij} s_i s_j,
         \qquad s \in \{-1, +1\}^N.
+
+    The model is the distribution :math:`P(s) = \exp\{-E(s)\} / Z`, whose normalizing constant
+    :math:`Z` is the partition function, so a low energy is a high probability: a positive
+    linear bias makes :math:`-1` the likelier value of its spin, and a negative quadratic bias
+    makes the two spins of its edge likelier to agree. These are the signs of ``dimod``, so the
+    biases go to a D-Wave sampler with their signs unchanged; texts that write
+    :math:`P(s) \propto \exp\{+\dots\}`, or the energy with minus signs, use biases of the
+    opposite sign. At an inverse temperature :math:`\beta` the distribution is proportional to
+    :math:`\exp\{-\beta E(s)\}`: the model itself is at :math:`\beta = 1`, and at
+    :math:`\beta = 0` all configurations are equally likely. Spin configurations, whether data
+    or samples, are floating-point tensors whose entries are ``-1`` or ``+1``, in the dtype of
+    the parameters (``torch.float32`` unless the model is cast), with one column per node in the
+    order of ``nodes``; leading dimensions are batch dimensions.
 
     The parameters are one linear bias per node, :attr:`linear`, and one quadratic bias per edge,
     :attr:`quadratic`, in the order of :attr:`edges`. Whenever a computation is a matrix
@@ -81,16 +101,20 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
     ``prefactor`` of about 1/6 then programs initial couplings of about 0.01, at the edge of its
     coupler precision; :math:`T_0 = 2` doubles them and is still well inside the paramagnetic
     phase. The linear biases are initialized to zero to avoid introducing any initial preference
-    for spin configurations.
+    for spin configurations. An infinite ``init_temperature`` starts every bias at zero, and
+    biases passed as ``linear`` and ``quadratic`` replace the initial ones.
 
     Hidden units are nodes that are not observed in the data. Observed spins of a model with
-    hidden units have one column per *visible* node, in the order of :attr:`visible_idx`;
-    :meth:`pad_visible` embeds them into the full node order with ``torch.nan`` marking the
-    hidden units. The learning objective :meth:`quasi_objective` takes complete spin
-    configurations, so the hidden units of the data are filled in first: exactly, with
-    :meth:`conditional_expectation`, when no two hidden units are adjacent, or with conditional
-    samples drawn by the ``complete`` method of a
-    :class:`~dwave.plugins.torch.samplers.TorchSampler` otherwise.
+    hidden units have one column per *visible* node, in the order of :attr:`visible_idx`. When no
+    two hidden units are adjacent (see :attr:`connected_hidden`), as in a restricted Boltzmann
+    machine, the hidden units are summed out in closed form: :meth:`free_energy` is the energy of
+    the visible units alone, and the learning objective :meth:`quasi_objective` takes the
+    observations as they are. Otherwise the objective takes complete spin configurations, and the
+    hidden units of the data are filled in first with conditional samples drawn by the
+    ``complete`` method of a :class:`~dwave.plugins.torch.samplers.TorchSampler`.
+    :meth:`pad_visible` embeds observations into the full node order with ``torch.nan`` marking
+    the hidden units, and :meth:`conditional_expectation` gives the expectations of unknown
+    spins that are not adjacent to each other.
 
     The graph attributes and buffers---``nodes``, ``edges``, ``node_to_idx``, ``edge_to_idx``,
     ``edge_idx_i`` and ``edge_idx_j``---are those of
@@ -105,13 +129,15 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
             edges (in either orientation) are rejected.
         hidden_nodes (Iterable[Hashable], optional): List of hidden nodes. Each hidden node must
             also be listed in ``nodes``.
-        linear (dict[Hashable, float], optional): A dictionary mapping from nodes of the
-            model to its corresponding linear bias.
-        quadratic (dict[tuple[Hashable, Hashable], float], optional): A dictionary mapping from
-            edges of the model to its corresponding quadratic bias.
+        linear (Mapping[Hashable, float] | torch.Tensor, optional): Linear biases, as accepted by
+            :meth:`set_linear`: a mapping from nodes to their biases, or a tensor of one bias per
+            node in the order of ``nodes``.
+        quadratic (Mapping[tuple[Hashable, Hashable], float] | torch.Tensor, optional): Quadratic
+            biases, as accepted by :meth:`set_quadratic`: a mapping from edges to their biases,
+            or a tensor of one bias per edge in the order of ``edges``.
         init_temperature (float): The initial temperature :math:`T_0` of the model in units of its
             critical temperature, which sets the standard deviations of the random initial
-            quadratic biases (see above). Defaults to 4.
+            quadratic biases (see above); ``math.inf`` initializes them to zero. Defaults to 4.
 
     Raises:
         ValueError: If ``nodes`` contains duplicates, an edge references an unknown node, an edge
@@ -127,15 +153,17 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         hidden_idx (torch.Tensor): Indices of the hidden units.
         hidden_nodes (tuple[Hashable, ...]): The hidden nodes.
         connected_hidden (bool): Whether any edge connects two hidden units, in which case
-            their conditional expectations given the visible units are not exact.
+            the hidden units cannot be summed out in closed form: their conditional expectations
+            given the visible units are not exact and :meth:`free_energy` is not available.
+        connected_visible (bool): Whether any edge connects two visible units.
     """
     def __init__(
         self,
         nodes: Iterable[Hashable],
         edges: Iterable[tuple[Hashable, Hashable]],
         hidden_nodes: Iterable[Hashable] | None = None,
-        linear: dict[Hashable, float] | None = None,
-        quadratic: dict[tuple[Hashable, Hashable], float] | None = None,
+        linear: Mapping[Hashable, float] | torch.Tensor | None = None,
+        quadratic: Mapping[tuple[Hashable, Hashable], float] | torch.Tensor | None = None,
         init_temperature: float = 4.0,
     ) -> None:
         super().__init__(nodes, edges)
@@ -164,6 +192,9 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         self.connected_hidden = bool(
             (is_hidden[self.edge_idx_i] & is_hidden[self.edge_idx_j]).any()
         )
+        self.connected_visible = bool(
+            (~is_hidden[self.edge_idx_i] & ~is_hidden[self.edge_idx_j]).any()
+        )
 
         if linear is not None:
             self.set_linear(linear)
@@ -175,17 +206,23 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
 
     # ------------------------------------------------------------------ parameters --------------
 
-    def set_linear(self, linear: dict[Hashable, float]) -> None:
+    def set_linear(self, linear: Mapping[Hashable, float] | torch.Tensor) -> None:
         """Set linear biases of the model.
 
         Args:
-            linear (dict[Hashable, float]): A dictionary mapping from nodes of the model to its
-                corresponding linear bias. Not all linear biases need to be set; nodes without a
-                mapping keep their current values.
+            linear (Mapping[Hashable, float] | torch.Tensor): A mapping from nodes of the model
+                to their linear biases, in which not all nodes need to appear (nodes without an
+                entry keep their current values); or a tensor of shape ``(n_nodes,)`` holding
+                the bias of every node in the order of :attr:`nodes`, which is cast to the dtype
+                and device of :attr:`linear`.
 
         Raises:
-            ValueError: If a node is not in the model.
+            ValueError: If a node is not in the model, or a tensor does not hold one bias per
+                node.
         """
+        if isinstance(linear, torch.Tensor):
+            self._copy_biases(self.linear, linear, "linear", "node")
+            return
         if not linear:
             return
         try:
@@ -197,18 +234,28 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         with torch.no_grad():
             self.linear[torch.tensor(node_idx, device=device)] = values
 
-    def set_quadratic(self, quadratic: dict[tuple[Hashable, Hashable], float]) -> None:
+    def set_quadratic(
+        self, quadratic: Mapping[tuple[Hashable, Hashable], float] | torch.Tensor
+    ) -> None:
         """Set quadratic biases of the model.
 
         Args:
-            quadratic (dict[tuple[Hashable, Hashable], float]): A dictionary mapping from edges of
-                the model, in either orientation, to its corresponding quadratic bias. Not all
-                quadratic biases need to be set; edges without a mapping keep their current values.
+            quadratic (Mapping[tuple[Hashable, Hashable], float] | torch.Tensor): A mapping from
+                edges of the model, in either orientation, to their quadratic biases, in which
+                not all edges need to appear (edges without an entry keep their current values);
+                or a tensor of shape ``(n_edges,)`` holding the bias of every edge in the order
+                of :attr:`edges`, which is cast to the dtype and device of :attr:`quadratic`.
+                The biases held by a matrix of couplings between the nodes are
+                ``model.quadratic_from_matrix(matrix)``.
 
         Raises:
             ValueError: If a key is not an edge of the model, e.g. it references an unknown
-                node, is a self-loop or joins two nodes that are not adjacent.
+                node, is a self-loop or joins two nodes that are not adjacent, or a tensor does
+                not hold one bias per edge.
         """
+        if isinstance(quadratic, torch.Tensor):
+            self._copy_biases(self.quadratic, quadratic, "quadratic", "edge")
+            return
         if not quadratic:
             return
         try:
@@ -221,6 +268,19 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         )
         with torch.no_grad():
             self.quadratic[torch.tensor(edge_idx, device=device)] = values
+
+    @staticmethod
+    def _copy_biases(
+        parameter: torch.nn.Parameter, values: torch.Tensor, name: str, unit: str
+    ) -> None:
+        """Copy a tensor of one bias per node or per edge into a parameter of the model."""
+        if values.shape != parameter.shape:
+            raise ValueError(
+                f"Expected {parameter.numel()} {name} biases (one per {unit}), got shape "
+                f"{tuple(values.shape)}."
+            )
+        with torch.no_grad():
+            parameter.copy_(values)
 
     # ------------------------------------------------------------------ graph --------------------
 
@@ -251,63 +311,70 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         Returns:
             torch.Tensor: Hamiltonians of shape (...,).
         """
-        return self.energy(x, self.linear, self.quadratic)
+        return self.energy(x)
 
-    def effective_field(
-        self,
-        x: torch.Tensor,
-        *,
-        linear: torch.Tensor | None = None,
-        quadratic: torch.Tensor | None = None,
-        idx: torch.Tensor | None = None,
-        quadratic_matrix: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        r"""Effective fields :math:`h_k + \sum_{l} J_{kl} s_l` acting on nodes.
+    def free_energy(self, x: torch.Tensor, beta: float | torch.Tensor = 1.0) -> torch.Tensor:
+        r"""Free energies of observations: the energies of the visible units with the hidden
+        units summed out.
 
-        The effective field of node :math:`k` is the derivative of the energy with respect to
-        :math:`s_k`; the conditional distribution of :math:`s_k` given all other spins is
-        :math:`P(s_k = \pm 1) = \sigma(\mp 2 h^{\text{eff}}_k)`. Entries of ``x`` that are
-        ``torch.nan`` denote unknown spins and contribute nothing to the fields, which makes this
-        method suitable both for block-Gibbs sampling (all spins known) and for conditioning
-        hidden units on visible units (hidden entries ``torch.nan``).
+        For observations :math:`v` of the visible units and hidden units :math:`u`,
+
+        .. math::
+
+            F_\beta(v) = -\log \sum_u \exp\{-\beta E(v, u)\}
+            = \beta \Big( \sum_{i} h_i v_i + \sum_{(i, j)} J_{ij} v_i v_j \Big)
+            - \sum_a \log 2 \cosh\big(\beta\, \theta_a(v)\big),
+            \qquad \theta_a(v) = h_a + \sum_i J_{ia} v_i,
+
+        where :math:`i, j` run over the visible units and their edges, :math:`a` over the hidden
+        units, and :math:`\theta_a` is the effective field of hidden unit :math:`a`. The sum over
+        the hidden units is exact when no two of them are adjacent, since they are then
+        independent of each other given the visible units. The distribution of the visible units
+        is :math:`P(v) = \exp\{-F_1(v)\} / Z` with the partition function :math:`Z` of the
+        model, so the log likelihood of an observation is ``-model.free_energy(v)`` minus
+        :math:`\log Z` (see
+        :func:`~dwave.plugins.torch.samplers.annealed_importance_sampling`), and the difference
+        of two free energies is a log ratio of probabilities that needs no :math:`\log Z`. The
+        free energy of a fully visible model is :math:`\beta` times its energy.
+
+        The free energy is differentiable with respect to the biases and the observations. Its
+        gradient with respect to the biases is the expectation, over the hidden units given the
+        observation, of the gradient of the energy, which is what :meth:`quasi_objective` uses.
 
         Args:
-            x (torch.Tensor): Spins of shape (..., N) where N denotes the number of variables in
-                the model; ``torch.nan`` marks unknown spins.
-            linear (torch.Tensor, optional): Linear biases to use instead of the model's
-                :attr:`linear`, possibly a batch of them (see
-                :meth:`~dwave.plugins.torch.graph.GraphIndex.effective_field`).
-            quadratic (torch.Tensor, optional): Quadratic biases of the edges to use instead of
-                the model's :attr:`quadratic`, possibly a batch of them, evaluated by the scatters
-                over the edges of the base method.
-            idx (torch.Tensor, optional): Indices of the nodes whose fields are returned. If
-                ``None``, the fields of all nodes are returned. Defaults to ``None``.
-            quadratic_matrix (torch.Tensor, optional): The
-                :meth:`~dwave.plugins.torch.graph.GraphIndex.quadratic_matrix` of the
-                quadratic biases, which a caller evaluating the fields of several blocks of nodes
-                can pass to avoid rebuilding it. Defaults to ``None``: when ``quadratic`` is not
-                given either, the matrix of the model's own biases, i.e. the dense product.
+            x (torch.Tensor): Observations of shape (..., V) where V is the number of visible
+                units, in the order of :attr:`visible_idx`.
+            beta (float | torch.Tensor): Inverse temperature; a tensor must broadcast against the
+                leading dimensions (...) of ``x``. Defaults to 1.
 
         Raises:
-            ValueError: If explicitly given biases do not hold one bias per node or per edge, are
-                not batched like the biases they are combined with, e.g. a batch of ``linear``
-                biases with the model's single set of quadratic biases, or both ``quadratic``
-                and ``quadratic_matrix`` are given.
+            ValueError: If two hidden units are adjacent, or the trailing dimension of ``x`` is
+                not the number of visible units.
 
         Returns:
-            torch.Tensor: Effective fields of shape (..., N) or (..., ``len(idx)``).
+            torch.Tensor: Free energies of shape (...).
         """
-        if linear is None:
-            linear = self.linear
-        if quadratic is None and quadratic_matrix is None:
-            quadratic_matrix = self.quadratic_matrix(self.quadratic)
-        return super().effective_field(
-            x,
-            linear=linear,
-            quadratic=quadratic,
-            idx=idx,
-            quadratic_matrix=quadratic_matrix,
-        )
+        if self.connected_hidden:
+            raise ValueError(
+                "The hidden units are summed out in closed form only if no two of them are "
+                "adjacent; this model has edges between hidden units. Complete observations "
+                "with samples of the hidden units instead (the `complete` method of a sampler)."
+            )
+        if x.shape[-1] != self.n_visible:
+            raise ValueError(
+                f"Expected observations with trailing dimension {self.n_visible} (number of "
+                f"visible units), got {x.shape[-1]}."
+            )
+        visible, hidden = self.visible_idx, self.hidden_idx
+        matrix = self.quadratic_matrix()
+        energy = x @ self.linear[visible]
+        if self.connected_visible:
+            # The symmetric block counts every edge between visible units twice
+            lateral = matrix[visible.unsqueeze(-1), visible]
+            energy = energy + 0.5 * ((x @ lateral) * x).sum(-1)
+        fields = self.linear[hidden] + x @ matrix[visible.unsqueeze(-1), hidden]
+        beta = torch.as_tensor(beta, dtype=energy.dtype, device=energy.device)
+        return beta * energy - _log_two_cosh(beta.unsqueeze(-1) * fields).sum(-1)
 
     def sufficient_statistics(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Batch-averaged sufficient statistics of spins, in the layout of the parameters.
@@ -336,7 +403,8 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         """Flatten all leading dimensions of a (..., N) tensor into one batch dimension."""
         if x.shape[-1] != self.n_nodes:
             raise ValueError(
-                f"Expected spins with trailing dimension {self.n_nodes}, got {x.shape[-1]}."
+                f"Expected spins with trailing dimension {self.n_nodes} (number of nodes), got "
+                f"{x.shape[-1]}."
             )
         return x.reshape(-1, self.n_nodes)
 
@@ -347,36 +415,82 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
         likelihood.
 
         The objective is the difference between the average energy of the data and the average
-        energy of spins drawn from the model, ``self(s_data).mean() - self(s_model).mean()``.
-        Its gradient with respect to the linear and quadratic biases is the difference of the
-        :meth:`sufficient_statistics` of data and model, i.e. the gradient of the negative log
-        likelihood. The objective is differentiable with respect to ``s_data`` as well, which
-        lets gradients flow into an encoder that produces the data (see
+        energy of spins drawn from the model. Its gradient with respect to the linear and
+        quadratic biases is the difference of the :meth:`sufficient_statistics` of data and
+        model, i.e. the gradient of the negative log likelihood. The objective is differentiable
+        with respect to ``s_data`` as well, which lets gradients flow into an encoder that
+        produces the data (see
         :func:`~dwave.plugins.torch.nn.functional.pseudo_kl_divergence_loss`).
 
-        Both arguments are complete spin configurations with one column per node. For a model
-        with hidden units, fill in the hidden units of the data first: exactly with
-        :meth:`conditional_expectation` when no two hidden units are adjacent, otherwise with
-        samples drawn conditioned on the data by the ``complete`` method of a
-        :class:`~dwave.plugins.torch.samplers.TorchSampler`:
+        Only the gradient of the objective has a meaning. Its value is not a likelihood, since
+        the partition function is missing from it, and it does not measure the progress of
+        training: compare the :meth:`sufficient_statistics` of the data with those of fresh
+        samples of the model instead. The data term is an average over the batch that is given.
+        The model term is a Monte Carlo estimate, whose noise shrinks as the number of samples
+        grows, and the gradient is an unbiased estimate of the gradient of the negative log
+        likelihood only if ``s_model`` follows the current distribution of the model: Markov
+        chains that persist between steps lag behind biases that change at every step, and the
+        samples of a quantum annealer follow the model approximately at best.
+
+        Either argument holds complete spin configurations, with one column per node, or, for a
+        model with hidden units, observations of the visible units, with one column per visible
+        node in the order of :attr:`visible_idx`. Observations enter with their
+        :meth:`free_energy`, the energy with the hidden units summed out, whose gradient is the
+        expectation of the sufficient statistics over the hidden units given the observation:
+        exactly the positive phase of the likelihood gradient for the data, and for spins drawn
+        from the model the same negative phase as their complete configurations give, at a lower
+        variance. This requires that no two hidden units are adjacent:
 
         .. code-block:: python
 
-            s_data = model.conditional_expectation(model.pad_visible(x))  # exact
-            s_data = sampler.complete(x)  # sampled
-            model.quasi_objective(s_data, sampler.sample()).backward()
+            model.quasi_objective(x, sampler.sample()).backward()  # x: (batch_size, n_visible)
+
+        When hidden units are adjacent, complete the data with samples of the hidden units drawn
+        by the ``complete`` method of a :class:`~dwave.plugins.torch.samplers.TorchSampler`:
+
+        .. code-block:: python
+
+            model.quasi_objective(sampler.complete(x), sampler.sample()).backward()
+
+        The data term is then a Monte Carlo estimate as well, and it is only as good as the
+        conditional samples. A :class:`~dwave.plugins.torch.samplers.BlockSampler` draws them
+        with a short Markov chain: it runs its ``schedule`` from random hidden spins with the
+        visible spins held fixed, so give that schedule several sweeps.
+
+        Statistics that were computed otherwise, such as moments of the data that are computed
+        once, enter the same objective as ``mean @ model.linear + second @ model.quadratic``,
+        the average energy of spins with the :meth:`sufficient_statistics` ``(mean, second)``.
 
         Args:
             s_data (torch.Tensor): Data spins of shape (..., N) where N denotes the number of
-                variables in the model. All leading dimensions are averaged over. Entries may be
+                variables in the model, or observations of shape (..., V) where V is the number
+                of visible units. All leading dimensions are averaged over. Entries may be
                 expectations of spins.
-            s_model (torch.Tensor): Spins drawn from the model, of shape (..., N). All leading
-                dimensions are averaged over.
+            s_model (torch.Tensor): Spins drawn from the model, of shape (..., N) or (..., V).
+                All leading dimensions are averaged over.
+
+        Raises:
+            ValueError: If the trailing dimension of an argument is neither the number of nodes
+                nor the number of visible units, or observations of the visible units are given
+                and two hidden units are adjacent.
 
         Returns:
             torch.Tensor: Scalar difference between the average energies of data and model.
         """
-        return self(self._flatten(s_data)).mean() - self(self._flatten(s_model)).mean()
+        return self._mean_energy(s_data) - self._mean_energy(s_model)
+
+    def _mean_energy(self, x: torch.Tensor) -> torch.Tensor:
+        """The average energy of complete configurations, or the average free energy of
+        observations of the visible units of a model with hidden units."""
+        if self.n_hidden and x.shape[-1] == self.n_visible:
+            return self.free_energy(x).mean()
+        if self.n_hidden and x.shape[-1] != self.n_nodes:
+            raise ValueError(
+                f"Expected complete configurations with trailing dimension {self.n_nodes} "
+                f"(number of nodes) or observations with trailing dimension {self.n_visible} "
+                f"(number of visible units), got {x.shape[-1]}."
+            )
+        return self(self._flatten(x)).mean()
 
     # ------------------------------------------------------------------ hidden units -------------
 
@@ -473,9 +587,15 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
 
         The model's biases are the fixed Hamiltonian of
         :func:`~dwave.plugins.torch.pseudolikelihood.fit_inverse_temperature`, which also returns
-        the standard error of the estimate. Samples of a quantum annealer are rarely Boltzmann at
-        unit inverse temperature; the reciprocal of the estimate is the ``prefactor`` with which
-        a :class:`~dwave.plugins.torch.samplers.DimodSampler` should submit the Hamiltonian.
+        the standard error of the estimate. The estimate is relative to the model's own biases:
+        samples of a device at inverse temperature ``beta`` that was given the biases scaled by
+        a ``prefactor`` have an estimate of about ``beta * prefactor``, and an estimate of 1
+        says that the samples are at the temperature of the model. Samples of a quantum annealer
+        are rarely Boltzmann at unit inverse temperature, so calibrate the ``prefactor`` of a
+        :class:`~dwave.plugins.torch.samplers.DimodSampler` by dividing it by the estimate of
+        its samples, ``sampler.prefactor /= model.estimate_beta(sampler.sample())``; from samples
+        drawn at a prefactor of 1, this is the reciprocal of the estimate. An estimate that is
+        infinite or not positive gives no prefactor.
 
         Args:
             spins (torch.Tensor): Complete spin configurations of shape (b, N) where b is the
@@ -489,7 +609,7 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
             float: The estimated inverse temperature; ``inf`` when no spin of the sample is
             excited against its effective field and ``-inf`` when every spin is.
         """
-        return float(fit_inverse_temperature(self, self.linear, self.quadratic, spins).beta)
+        return float(fit_inverse_temperature(self, spins).beta)
 
     # ------------------------------------------------------------------ pseudolikelihood ---------
 
@@ -534,11 +654,7 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
             PseudolikelihoodFit: The fitted biases, in ``torch.float64``, and the diagnostics of
             the fit.
         """
-        if self.hidden_nodes:
-            raise ValueError(
-                f"Maximum pseudolikelihood fits fully visible models; this model has "
-                f"{self.n_hidden} hidden units, whose spins the data does not contain."
-            )
+        self._require_fully_visible("Maximum pseudolikelihood")
         fit = fit_pseudolikelihood(
             self,
             spins,
@@ -549,7 +665,45 @@ class GraphRestrictedBoltzmannMachine(GraphIndex):
             l1=l1,
             l2=l2,
         )
-        with torch.no_grad():
-            self.linear.copy_(fit.linear.to(self.linear.dtype))
-            self.quadratic.copy_(fit.quadratic.to(self.quadratic.dtype))
+        self.set_linear(fit.linear)
+        self.set_quadratic(fit.quadratic)
+        return fit
+
+    def _require_fully_visible(self, estimator: str) -> None:
+        """Raise unless the model has no hidden units, whose spins the data does not contain."""
+        if self.hidden_nodes:
+            raise ValueError(
+                f"{estimator} fits fully visible models; this model has {self.n_hidden} hidden "
+                "units, whose spins the data does not contain."
+            )
+
+    # ------------------------------------------------------------------ Bethe inverse ------------
+
+    def fit_bethe(self, spins: torch.Tensor, *, smoothing: float | None = None) -> BetheFit:
+        """Fit the biases to spin data by the Bethe inverse, in place.
+
+        The closed-form estimate of :func:`~dwave.plugins.torch.bethe.fit_bethe`, read off the
+        means and the covariances of the data without iteration and without a sampler, replaces
+        :attr:`linear` and :attr:`quadratic` (cast to their dtype). It is exact on the moments
+        of a model whose graph is a tree and an approximation otherwise, which makes it a start
+        for the fits that iterate. Only a fully visible model can be fitted.
+
+        Args:
+            spins (torch.Tensor): ``±1`` configurations of shape (b, N) where b is the sample
+                size and N the number of nodes, in the order of :attr:`nodes`.
+            smoothing (float, optional): Share of independence mixed into the table of every
+                pair of spins. Defaults to ``None``, one further configuration of independent
+                spins.
+
+        Raises:
+            ValueError: If the model has hidden units, or as the function raises.
+
+        Returns:
+            BetheFit: The fitted biases, in ``torch.float64``, and the edges whose estimate is a
+            bound.
+        """
+        self._require_fully_visible("The Bethe inverse")
+        fit = fit_bethe(self, spins, smoothing=smoothing)
+        self.set_linear(fit.linear)
+        self.set_quadratic(fit.quadratic)
         return fit

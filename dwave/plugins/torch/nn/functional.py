@@ -36,6 +36,7 @@ __all__ = [
     "leave_one_out",
     "maximum_mean_discrepancy_loss",
     "pseudo_kl_divergence_loss",
+    "straight_through_spins",
 ]
 
 
@@ -71,14 +72,16 @@ def maximum_mean_discrepancy_loss(
     kernel, whose estimate is the mean squared error per order-:math:`k` parity coefficient (the
     order-:math:`k` Fourier weight of the mismatch). The kernels are evaluated at the real
     distance :math:`d = (dim - \langle x, y \rangle) / 2`: on hard spins this is the Hamming
-    distance and every entry is exact, and on soft spins in ``[-1, 1]`` (a ``tanh`` output, or
-    the straight-through spins of :func:`gumbel_spins`) the loss is a smooth surrogate whose
-    minimizers at the corners of the cube are the hard-spin ones. Between the corners the
-    headline's Gaussian surrogate :math:`e^{-(dim - \langle x, y \rangle) / (2 \sqrt{dim})}` is
-    still a positive-definite kernel, so entry 0 is a squared MMD of soft points too; the
-    order-``k`` surrogates for ``k >= 2`` are polynomials in the inner product that are not
-    positive definite off the corners, so those entries are smooth extensions of the hard-spin
-    estimates rather than squared MMDs of the soft points. Both samples receive their gradient
+    distance and every entry is exact, and on soft spins in ``[-1, 1]`` (a ``tanh`` output) the
+    loss is a smooth extension that agrees with the hard-spin estimate at the corners of the
+    cube. Between the corners the headline's Gaussian surrogate
+    :math:`e^{-(dim - \langle x, y \rangle) / (2 \sqrt{dim})}` is still a positive-definite
+    kernel, and so are the order-1 kernel and, up to a constant that cancels in the estimate,
+    the order-2 kernel (for ``dim >= 4``), so these entries are squared MMDs of soft points too.
+    From order 3 on the extensions are not positive definite off the corners, so those entries,
+    and an alpha row that weighs them, are smooth extensions of the hard-spin estimates that
+    can be negative in the population: round soft spins with :func:`straight_through_spins`
+    to train on them. Both samples receive their gradient
     through the inner products; the order kernels are summed by
     :class:`~dwave.plugins.torch.kernels.KravchukSums` in memory that does not grow with
     ``dim``.
@@ -86,8 +89,12 @@ def maximum_mean_discrepancy_loss(
     With ``block_size`` given, both samples must hold the same number of rows ``m`` and are cut
     into ``m / block_size`` blocks scored block against block and averaged, the paired
     construction of :meth:`~dwave.plugins.torch.evaluation.Evaluator.score`, with Gram work and
-    memory falling from ``O(m^2)`` to ``O(m block_size)``. Nothing is cast: ``x``, ``y`` and
-    ``alpha`` must share one dtype and device.
+    memory falling from ``O(m^2)`` to ``O(m block_size)``.
+
+    The computation runs in the wider of the two samples' dtypes, so the ``torch.float32``
+    samples of a sampler meet data in ``torch.float64`` as they are, and the kernel weights are
+    cast to that dtype and moved to the samples' device, so the weights of an evaluator serve
+    any sample. The two samples must be on one device.
 
     Args:
         x (torch.Tensor): A ``(n_x, dim)`` tensor of samples from distribution ``p``, hard or
@@ -107,8 +114,8 @@ def maximum_mean_discrepancy_loss(
             the row counts differ.
 
     Returns:
-        torch.Tensor: A ``(dim + 1,)`` tensor in the samples' dtype: per profile, the unbiased
-        estimate of the squared MMD, differentiable in ``x`` and ``y``.
+        torch.Tensor: A ``(dim + 1,)`` tensor in the wider of the samples' dtypes: per profile,
+        the unbiased estimate of the squared MMD, differentiable in ``x`` and ``y``.
     """
     _check_soft_spins(x, "x")
     _check_soft_spins(y, "y")
@@ -129,6 +136,8 @@ def maximum_mean_discrepancy_loss(
     dim = x.shape[1]
     if alpha is not None:
         _validate_alpha(alpha, dim)
+    dtype = torch.promote_types(x.dtype, y.dtype)
+    x, y = x.to(dtype), y.to(dtype)
     if block_size is None:
         blocks = [(x, y)]
     else:
@@ -156,10 +165,10 @@ def maximum_mean_discrepancy_loss(
 
 
 def pseudo_kl_divergence_loss(
+    boltzmann_machine: GraphRestrictedBoltzmannMachine,
     spins: torch.Tensor,
     logits: torch.Tensor,
     samples: torch.Tensor,
-    boltzmann_machine: GraphRestrictedBoltzmannMachine,
 ) -> torch.Tensor:
     """A pseudo Kullback-Leibler divergence loss function for a discrete autoencoder with a
     Boltzmann machine prior.
@@ -171,21 +180,42 @@ def pseudo_kl_divergence_loss(
     Boltzmann machine (up to a constant that does not depend on the encoder) minus the entropy of
     the encoder's factorized distribution over the spins of each data point.
 
+    The value is therefore no measure of the divergence. In place of the logarithm of the
+    partition function of the Boltzmann machine it holds minus the average energy of
+    ``samples``, so it differs from the KL divergence by a term that does not depend on the
+    encoder: with ``spins`` drawn from the encoder's distribution and ``samples`` drawn from the
+    Boltzmann machine, its expectation is the KL divergence, averaged over the batch, minus the
+    entropy of the Boltzmann machine. The value is negative, on average, whenever the divergence
+    is the smaller of the two. The gradient is an estimate of the gradient of the KL divergence.
+    With respect to the parameters of the Boltzmann machine it is a Monte Carlo estimate from
+    ``spins`` and ``samples``, which is unbiased when ``samples`` follow the Boltzmann machine.
+    With respect to the encoder it is the exact gradient of the entropy term plus the gradient of
+    the energy term through ``spins``, which for :func:`gumbel_spins` is the gradient of the
+    relaxation and not of the discrete draw.
+
     Args:
+        boltzmann_machine (GraphRestrictedBoltzmannMachine): The Boltzmann machine prior. Any
+            object with a ``quasi_objective(s_data, s_model)`` method is accepted.
         spins (torch.Tensor): A tensor of spins of shape (batch_size, n_spins) or shape
-            (batch_size, n_samples, n_spins) obtained from a stochastic function that
+            (batch_size, num_samples, n_spins) obtained from a stochastic function that
             maps the output of the encoder (logit representation) to a spin
             representation, e.g. :func:`gumbel_spins`.
         logits (torch.Tensor): A tensor of logits of shape (batch_size, n_spins). These
             logits are the raw output of the encoder.
         samples (torch.Tensor): A tensor of samples from the Boltzmann machine, of shape
-            (num_samples, n_spins).
-        boltzmann_machine (GraphRestrictedBoltzmannMachine): The Boltzmann machine prior. Any
-            object with a ``quasi_objective(s_data, s_model)`` method is accepted.
+            (m, n_spins) for any number m of samples.
+
+    Raises:
+        TypeError: If ``boltzmann_machine`` is a tensor, as when the prior is passed last.
 
     Returns:
         torch.Tensor: The computed pseudo KL divergence loss.
     """
+    if isinstance(boltzmann_machine, torch.Tensor):
+        raise TypeError(
+            "The prior comes first: the arguments are (boltzmann_machine, spins, logits, "
+            "samples), got a tensor as `boltzmann_machine`."
+        )
     probabilities = torch.sigmoid(logits)
     # Entropy of the factorized encoder distribution of each data point is the *sum* of the
     # per-spin binary entropies; like the energy term below it is then averaged over the batch.
@@ -196,7 +226,7 @@ def pseudo_kl_divergence_loss(
     return cross_entropy - entropy
 
 
-def gumbel_spins(logits: torch.Tensor, n_samples: int = 1, tau: float = 1 / 7) -> torch.Tensor:
+def gumbel_spins(logits: torch.Tensor, num_samples: int = 1, tau: float = 1 / 7) -> torch.Tensor:
     r"""Samples spins from the factorized distribution of encoder logits with the straight-through
     Gumbel-softmax estimator.
 
@@ -210,19 +240,41 @@ def gumbel_spins(logits: torch.Tensor, n_samples: int = 1, tau: float = 1 / 7) -
 
     Args:
         logits (torch.Tensor): Logits of shape (batch_size, l1, l2, ...).
-        n_samples (int): Number of spin configurations drawn per row of logits. Defaults to 1.
+        num_samples (int): Number of spin configurations drawn per row of logits. Defaults to 1.
         tau (float): Temperature of the Gumbel-softmax relaxation. Defaults to ``1/7``.
 
     Returns:
-        torch.Tensor: Spins in ``{-1, +1}`` of shape (batch_size, n_samples, l1, l2, ...),
+        torch.Tensor: Spins in ``{-1, +1}`` of shape (batch_size, num_samples, l1, l2, ...),
         differentiable with respect to ``logits``.
     """
-    expanded = logits.unsqueeze(1).expand(-1, n_samples, *logits.shape[1:])
+    expanded = logits.unsqueeze(1).expand(-1, num_samples, *logits.shape[1:])
     two_class = torch.stack((expanded, torch.zeros_like(expanded)), dim=-1)
     one_hot = torch.nn.functional.gumbel_softmax(two_class, tau=tau, hard=True)
     # The first class indicates s = +1; the straight-through estimator can leave the indicator a
     # rounding error away from {0, 1}.
     return 2 * one_hot[..., 0] - 1
+
+
+def straight_through_spins(x: torch.Tensor) -> torch.Tensor:
+    r"""Rounds soft spins to spins with the straight-through estimator.
+
+    The forward pass yields exact spins, :math:`+1` where ``x`` is non-negative and :math:`-1`
+    elsewhere, and the backward pass treats the rounding as the identity, so the gradient with
+    respect to ``x`` is the gradient with respect to the spins. This is the deterministic
+    counterpart of :func:`gumbel_spins`: an encoder squashes its output into ``[-1, 1]``, for
+    example with ``torch.tanh``, a clamp or ``torch.nn.functional.hardtanh``, and rounds it,
+    ``straight_through_spins(torch.tanh(z))``; the squashing decides where the gradient vanishes.
+
+    Args:
+        x (torch.Tensor): Finite soft spins of any shape.
+
+    Returns:
+        torch.Tensor: Spins in ``{-1, +1}`` of the shape and dtype of ``x``, differentiable with
+        respect to ``x``.
+    """
+    spins = torch.where(x >= 0, 1.0, -1.0).to(x.dtype)
+    # x - x.detach() is exactly zero for finite x, so the forward value is exactly the spins
+    return spins + (x - x.detach())
 
 
 def leave_one_out(
@@ -251,11 +303,11 @@ def leave_one_out(
 
 def expectation(
     graph: GraphIndex,
-    linear: torch.Tensor,
-    quadratic: torch.Tensor,
     spins: torch.Tensor,
     statistic: Callable[..., torch.Tensor],
     *inputs: torch.Tensor,
+    linear: torch.Tensor | None = None,
+    quadratic: torch.Tensor | None = None,
 ) -> torch.Tensor:
     r"""A statistic of samples of Ising models, with an unbiased gradient of its expectation with
     respect to the biases.
@@ -285,17 +337,32 @@ def expectation(
     :math:`g` the weights are :math:`(g(s_m) - \bar g) / (M - 1)` and the gradient is the unbiased
     sample covariance :math:`-\mathrm{Cov}(g, T)`.
 
+    Two conditions bound this unbiasedness. First, the samples must be independent draws of
+    :math:`p_\theta` for the biases given. Markov chains of a few sweeps, such as those of
+    ``sample_biases`` with a short ``schedule``, meet this only approximately, and so do
+    persistent chains that are kept between calls while the biases change. Samples drawn at
+    another inverse temperature :math:`\beta`, from :math:`\exp\{-\beta E_\theta\}`, give the
+    gradient of the expectation under that distribution divided by :math:`\beta`; for a device
+    with a temperature of its own, set the ``prefactor`` of its
+    :class:`~dwave.plugins.torch.samplers.DimodSampler` to :math:`1 / \beta` first. Second, the
+    estimator is unbiased for the statistic and not for a nonlinear function of its value. A
+    loss computed from the value, such as the squared error of a
+    :class:`~dwave.plugins.torch.nn.Mean` output to a target, is evaluated at the statistic of
+    :math:`M` samples and not at its expectation: its gradient aims at the loss of the
+    expectation and carries a bias of order :math:`1 / M` (for a squared mean spin it is, on
+    average, the gradient of the squared expectation times :math:`1 - 2 / M`). A loss passed as
+    the statistic aims at another quantity, the expectation of the loss, and its gradient is
+    unbiased in the sense above.
+
     The gradient with respect to everything else---the parameters of ``statistic`` and the further
     ``inputs``---is the ordinary gradient of the value, i.e. the sample mean of the pathwise
     derivative, which is the gradient of the expectation because the distribution of the samples
     does not depend on them. The samples themselves receive no gradient.
 
     Args:
-        graph (GraphIndex): The graph of the Ising models.
-        linear (torch.Tensor): Linear biases of shape ``(*batch, n_nodes)``, or ``(n_nodes,)`` for
-            a single model.
-        quadratic (torch.Tensor): Quadratic biases of the edges of shape ``(*batch, n_edges)``, or
-            ``(n_edges,)``, in the order of the graph's edges.
+        graph (GraphIndex): The graph of the Ising models; a model, such as a
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`, to
+            differentiate with respect to its own biases.
         spins (torch.Tensor): Samples of shape ``(*batch, M, n_nodes)`` drawn from the models at
             unit inverse temperature, ``M`` per model.
         statistic (Callable): Maps ``spins`` and ``inputs`` to a tensor of shape ``(*batch, D)``
@@ -306,8 +373,15 @@ def expectation(
             evaluated once per sample (see :func:`leave_one_out`).
         *inputs (torch.Tensor): Further inputs of ``statistic``, such as the reference sample of
             :class:`~dwave.plugins.torch.nn.SquaredMMD`.
+        linear (torch.Tensor, optional): Linear biases of shape ``(*batch, n_nodes)``, or
+            ``(n_nodes,)`` for a single model. Defaults to ``None``, the graph module's own.
+        quadratic (torch.Tensor, optional): Quadratic biases of the edges of shape
+            ``(*batch, n_edges)``, or ``(n_edges,)``, in the order of the graph's edges. Defaults
+            to ``None``, the graph module's own.
 
     Raises:
+        TypeError: If biases are left out and the graph module holds none of its own, or
+            ``statistic`` is not callable.
         ValueError: If the shapes are inconsistent, fewer than two samples per model are given
             (three for :class:`~dwave.plugins.torch.nn.SquaredMMD`, whose leave-one-out values
             need two remaining samples), or the statistic does not return one row per model.
@@ -315,6 +389,16 @@ def expectation(
     Returns:
         torch.Tensor: ``statistic(spins, *inputs)``, of shape ``(*batch, D)``.
     """
+    if not callable(statistic):
+        raise TypeError(
+            "`statistic` should be a callable of the samples, got a "
+            f"{type(statistic).__name__}: the arguments are (graph, spins, statistic, *inputs), "
+            "and the biases are the keyword arguments `linear` and `quadratic`."
+        )
+    if linear is None:
+        linear = graph._own("linear")
+    if quadratic is None:
+        quadratic = graph._own("quadratic")
     graph.validate_spins(spins, graph.validate_biases(linear, quadratic), values=False)
     batch_shape, n_samples = spins.shape[:-2], spins.shape[-2]
     if n_samples < 2:

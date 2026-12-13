@@ -14,7 +14,8 @@
 """Kernel-score evaluation of generative models of spins by interaction order.
 
 The plots of :mod:`dwave.plugins.torch.evaluation.visualize` require matplotlib and are imported
-explicitly.
+explicitly. The quick start is the ``README.md`` beside this module, and ``docs/evaluation.md``
+is the formal reference.
 """
 
 from dwave.plugins.torch.evaluation.estimator import *

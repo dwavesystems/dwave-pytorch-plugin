@@ -95,19 +95,18 @@ def run(use_qpu: bool, num_reads: int, batch_size: int, n_iterations: int, fully
         # Sample from the model
         s = sampler.sample()
 
-        # Measure the effective inverse temperature
-        measured_beta = grbm.estimate_beta(s)
+        # Measure the effective inverse temperature of the sampler. The estimate compares the
+        # samples with the model's own, unscaled biases, so samples drawn with a prefactor give
+        # the sampler's inverse temperature times that prefactor
+        measured_beta = grbm.estimate_beta(s) / sampler.prefactor
 
         # Reset the gradients of the model weights
         opt_grbm.zero_grad()
 
-        # Positive phase: the objective takes complete spin configurations, so fill in the hidden
-        # units (if any) with their exact conditional expectations given the data
-        s_data = x if fully_visible else grbm.conditional_expectation(grbm.pad_visible(x))
-
         # Compute a quasi-objective---this quasi-objective yields the same gradient as the negative
-        # log likelihood of the model
-        quasi = grbm.quasi_objective(s_data, s)
+        # log likelihood of the model. Positive phase: the data are observations of the visible
+        # units; the hidden units (if any) are not adjacent, so the objective sums them out exactly
+        quasi = grbm.quasi_objective(x, s)
 
         # Backpropagate gradients
         quasi.backward()

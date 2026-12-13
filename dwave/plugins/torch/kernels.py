@@ -252,8 +252,9 @@ class KravchukSums(torch.autograd.Function):
     :math:`S_k / E` is the mean order-:math:`k` kernel value over the pairs, which
     :func:`kernel_means` returns.
 
-    Plain autograd through the recurrence would keep one row of ``E`` entries per order alive
-    between forward and backward, ``(dim + 1) E`` floats; this function saves only ``d`` and
+    Plain autograd through the recurrence would keep the rows of the ``dim // 2 + 1`` orders
+    it sweeps alive between forward and backward, a few tensors of ``E`` entries each, a count
+    that grows with ``dim``; this function saves only ``d`` and
     recomputes the rows in the backward sweep, carrying their derivatives alongside, so both
     passes cost ``O(E dim)`` time and a handful of tensors of ``d``'s size. The backward pass is
     the exact vector-Jacobian product of the functions the forward evaluates (``docs/evaluation.md``
@@ -357,8 +358,8 @@ def kernel_means(
     ``alpha`` are given, the alpha row :math:`\sum_k \alpha_k \cdot` (order-``k`` mean). At
     integer distances every entry is the mean of the corresponding row of
     :func:`kernel_profiles`; at real distances, the smooth extension. Differentiable in
-    ``distances``, in ``O(E)`` memory. Nothing is cast: ``alpha`` must share the dtype and device
-    of ``distances``.
+    ``distances``, in ``O(E)`` memory. The kernel weights are cast to the dtype of the distances
+    and moved to their device.
 
     Args:
         distances (torch.Tensor): Real Hamming distances in ``[0, dim]`` of shape ``(..., E)``
@@ -383,7 +384,7 @@ def kernel_means(
     if alpha is None:
         head = torch.exp(-distances / math.sqrt(dim)).sum(-1) / count
     else:
-        head = torch.einsum("k,k...->...", alpha, means[1:])
+        head = torch.einsum("k,k...->...", alpha.to(means), means[1:])
     return torch.cat([head[None], means[1:]])
 
 

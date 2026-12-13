@@ -19,6 +19,7 @@ import torch
 from dwave.plugins.torch.kernels import kernel_profiles
 from dwave.plugins.torch.nn.functional import gumbel_spins
 from dwave.plugins.torch.nn.functional import maximum_mean_discrepancy_loss as mmd_loss
+from dwave.plugins.torch.nn.functional import straight_through_spins
 from tests.helper_functions import randspins
 
 
@@ -107,6 +108,26 @@ class TestMaximumMeanDiscrepancyLoss(unittest.TestCase):
         mmd_loss(hard, randspins(6, 4, seed=8).double(), block_size=3)[0].backward()
         self.assertTrue(hard.grad.isfinite().all())
 
+    def test_two_dtypes_are_scored_in_the_wider_one(self):
+        # A sampler returns float32 spins, while data, and the kernel weights an evaluator
+        # calibrated, are often float64: the loss computes in the wider dtype of the two samples
+        # and the weights follow
+        x = randspins(12, 5, seed=3).double()
+        y = torch.tanh(torch.linspace(-2.0, 2.0, 40, dtype=torch.float64).reshape(8, 5))
+        alpha = torch.tensor([0.4, 0.3, 0.2, 0.1, 0.0], dtype=torch.float64)
+        expected = mmd_loss(x, y, alpha)
+        narrow = x.float().requires_grad_()
+        mixed = mmd_loss(narrow, y, alpha)
+        self.assertEqual(torch.float64, mixed.dtype)
+        torch.testing.assert_close(mixed, expected)  # float32 holds spins exactly
+        mixed[0].backward()
+        self.assertEqual(torch.float32, narrow.grad.dtype)
+        self.assertTrue(bool((narrow.grad != 0).any()))
+        with self.subTest("The weights are cast to the samples, not the samples to the weights"):
+            single = mmd_loss(x.float(), y.float(), alpha)
+            self.assertEqual(torch.float32, single.dtype)
+            torch.testing.assert_close(single.double(), expected, rtol=1e-4, atol=1e-5)
+
     def test_validation(self):
         x = torch.tensor([[1.0, -1.0], [1.0, 1.0]])
         with self.assertRaisesRegex(ValueError, "at least two samples"):
@@ -135,7 +156,7 @@ class TestMaximumMeanDiscrepancyLoss(unittest.TestCase):
 class TestGumbelSpins(unittest.TestCase):
     def test_shape_and_values(self):
         logits = torch.linspace(-2, 2, 24).reshape(4, 3, 2)
-        spins = gumbel_spins(logits, n_samples=5)
+        spins = gumbel_spins(logits, num_samples=5)
         self.assertEqual((4, 5, 3, 2), tuple(spins.shape))
         self.assertTrue(torch.all(spins.abs() == 1))
         self.assertEqual((4, 1, 3, 2), tuple(gumbel_spins(logits).shape))
@@ -143,7 +164,7 @@ class TestGumbelSpins(unittest.TestCase):
     def test_strong_logits_are_deterministic(self):
         # A logit of 20 is flipped by the Gumbel noise with probability sigmoid(-20), i.e. never
         logits = torch.tensor([[20.0, -20.0], [-20.0, 20.0]])
-        spins = gumbel_spins(logits, n_samples=100)
+        spins = gumbel_spins(logits, num_samples=100)
         expected = torch.tensor([[1.0, -1.0], [-1.0, 1.0]]).unsqueeze(1).expand(-1, 100, -1)
         torch.testing.assert_close(spins, expected)
 
@@ -151,10 +172,41 @@ class TestGumbelSpins(unittest.TestCase):
         # At a high temperature the relaxation never saturates, so every logit receives a positive
         # gradient from every sample while the forward spins are still exactly ±1
         logits = torch.zeros(3, 4, requires_grad=True)
-        spins = gumbel_spins(logits, n_samples=7, tau=100.0)
+        spins = gumbel_spins(logits, num_samples=7, tau=100.0)
         self.assertTrue(torch.all(spins.abs() == 1))
         spins.sum().backward()
         self.assertTrue(torch.all(logits.grad > 0))
+
+
+class TestStraightThroughSpins(unittest.TestCase):
+    def test_forward_is_the_sign_and_backward_the_identity(self):
+        x = torch.tensor([[-0.7, 0.0, 0.3], [2.5, -1e-9, -0.0]], requires_grad=True)
+        spins = straight_through_spins(x)
+        # exactly ±1, with +1 at zero
+        self.assertEqual(spins.tolist(), [[-1.0, 1.0, 1.0], [1.0, -1.0, 1.0]])
+        self.assertEqual((spins.dtype, spins.shape), (x.dtype, x.shape))
+        weights = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+        (weights * spins).sum().backward()
+        torch.testing.assert_close(x.grad, weights)
+
+    def test_the_squashing_shapes_the_gradient(self):
+        # Composed with a squashing, the gradient is that of the squashing, and the forward
+        # value is still exactly ±1: the spins of an encoder go into every loss of the package
+        z = torch.linspace(-3, 3, 14, dtype=torch.float64).reshape(2, 7).requires_grad_()
+        spins = straight_through_spins(torch.tanh(z))
+        self.assertTrue(torch.all(spins.abs() == 1))
+        spins.sum().backward()
+        torch.testing.assert_close(z.grad, 1 - torch.tanh(z.detach()) ** 2)
+        reference = torch.ones(3, 7, dtype=torch.float64)
+        loss = mmd_loss(straight_through_spins(torch.tanh(z)), reference)
+        self.assertTrue(loss.isfinite().all() and loss.requires_grad)
+
+    def test_dtypes(self):
+        for dtype in (torch.float32, torch.float64):
+            spins = straight_through_spins(torch.randn(50, 20, dtype=dtype))
+            self.assertEqual(spins.dtype, dtype)
+            self.assertTrue(torch.all(spins.abs() == 1))
+
 
 if __name__ == "__main__":
     unittest.main()

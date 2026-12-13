@@ -31,6 +31,7 @@ from dwave.system.temperatures import maximum_pseudolikelihood as mpl
 from dwave.system.temperatures import maximum_pseudolikelihood_temperature as mple
 
 from dwave.plugins.torch.graph import GraphIndex
+from dwave.plugins.torch.models import GraphRestrictedBoltzmannMachine
 from dwave.plugins.torch.pseudolikelihood import (
     InverseTemperatureFit,
     PseudolikelihoodFit,
@@ -113,23 +114,23 @@ def ocean_beta(graph, linear, quadratic, spins) -> float:
 
 class TestNegativeLogPseudolikelihood(unittest.TestCase):
     def test_hand_worked_values(self):
-        torch.testing.assert_close(nlpl(GRAPH, LINEAR, QUADRATIC, SPINS, reduction="none"), NLPL)
-        torch.testing.assert_close(nlpl(GRAPH, LINEAR, QUADRATIC, SPINS), NLPL.mean())
-        torch.testing.assert_close(nlpl(GRAPH, LINEAR, QUADRATIC, SPINS, reduction="sum"), NLPL.sum())
+        torch.testing.assert_close(nlpl(GRAPH, SPINS, linear=LINEAR, quadratic=QUADRATIC, reduction="none"), NLPL)
+        torch.testing.assert_close(nlpl(GRAPH, SPINS, linear=LINEAR, quadratic=QUADRATIC), NLPL.mean())
+        torch.testing.assert_close(nlpl(GRAPH, SPINS, linear=LINEAR, quadratic=QUADRATIC, reduction="sum"), NLPL.sum())
         with self.subTest("The value is in the dtype of the biases, whatever the spins' dtype"):
-            value = nlpl(GRAPH, LINEAR.float(), QUADRATIC.float(), SPINS.long())
+            value = nlpl(GRAPH, SPINS.long(), linear=LINEAR.float(), quadratic=QUADRATIC.float())
             self.assertEqual(torch.float32, value.dtype)
             torch.testing.assert_close(value, NLPL.mean().float())
 
     def test_batched_models(self):
         # The first two configurations under the first model, the last two under the second
         spins = torch.stack([SPINS[:2], SPINS[2:]])
-        values = nlpl(GRAPH, LINEAR_2, QUADRATIC_2, spins, reduction="none")
+        values = nlpl(GRAPH, spins, linear=LINEAR_2, quadratic=QUADRATIC_2, reduction="none")
         torch.testing.assert_close(values, torch.stack([NLPL[:2], NLPL_2]))
-        means = nlpl(GRAPH, LINEAR_2, QUADRATIC_2, spins)
+        means = nlpl(GRAPH, spins, linear=LINEAR_2, quadratic=QUADRATIC_2)
         torch.testing.assert_close(means, torch.stack([NLPL[:2].mean(), NLPL_2.mean()]))
         with self.subTest("Unbatched biases apply to every leading index of the spins"):
-            values = nlpl(GRAPH, LINEAR, QUADRATIC, SPINS.reshape(2, 2, 4))
+            values = nlpl(GRAPH, SPINS.reshape(2, 2, 4), linear=LINEAR, quadratic=QUADRATIC)
             torch.testing.assert_close(values, NLPL.reshape(2, 2).mean(-1))
 
     def test_gradients(self):
@@ -138,35 +139,86 @@ class TestNegativeLogPseudolikelihood(unittest.TestCase):
             with self.subTest(dense=dense):
                 biases = LINEAR.clone().requires_grad_(), QUADRATIC.clone().requires_grad_()
                 self.assertTrue(torch.autograd.gradcheck(
-                    lambda h, J: nlpl(GRAPH, h, J, SPINS, dense=dense), biases
+                    lambda h, J: nlpl(GRAPH, SPINS, linear=h, quadratic=J, dense=dense), biases
                 ))
         with self.subTest("The scatter path gives the hand-worked values, batched too"):
             spins = torch.stack([SPINS[:2], SPINS[2:]])
-            values = nlpl(GRAPH, LINEAR_2, QUADRATIC_2, spins, reduction="none", dense=False)
+            values = nlpl(GRAPH, spins, linear=LINEAR_2, quadratic=QUADRATIC_2, reduction="none", dense=False)
             torch.testing.assert_close(values, torch.stack([NLPL[:2], NLPL_2]))
 
     def test_validation(self):
         spins = SPINS[:3]
         with self.assertRaisesRegex(ValueError, "reduction"):
-            nlpl(GRAPH, LINEAR, QUADRATIC, spins, reduction="max")
+            nlpl(GRAPH, spins, linear=LINEAR, quadratic=QUADRATIC, reduction="max")
         with self.assertRaisesRegex(ValueError, "one per node"):
-            nlpl(GRAPH, LINEAR[:3], QUADRATIC, spins)
+            nlpl(GRAPH, spins, linear=LINEAR[:3], quadratic=QUADRATIC)
         with self.assertRaisesRegex(ValueError, "one per edge"):
-            nlpl(GRAPH, LINEAR, QUADRATIC[:3], spins)
+            nlpl(GRAPH, spins, linear=LINEAR, quadratic=QUADRATIC[:3])
         with self.assertRaisesRegex(ValueError, "same batch of models"):
-            nlpl(GRAPH, LINEAR_2, QUADRATIC, spins)
+            nlpl(GRAPH, spins, linear=LINEAR_2, quadratic=QUADRATIC)
         with self.assertRaisesRegex(ValueError, r"spins must have shape \(\.\.\., M, 4\)"):
-            nlpl(GRAPH, LINEAR, QUADRATIC, spins[:, :3])
+            nlpl(GRAPH, spins[:, :3], linear=LINEAR, quadratic=QUADRATIC)
         with self.assertRaisesRegex(ValueError, r"spins must have shape \(\.\.\., M, 4\)"):
-            nlpl(GRAPH, LINEAR, QUADRATIC, spins[0])
+            nlpl(GRAPH, spins[0], linear=LINEAR, quadratic=QUADRATIC)
         with self.assertRaisesRegex(ValueError, "batched like the biases"):
-            nlpl(GRAPH, LINEAR_2, QUADRATIC_2, SPINS.expand(3, 4, 4))
+            nlpl(GRAPH, SPINS.expand(3, 4, 4), linear=LINEAR_2, quadratic=QUADRATIC_2)
         with self.assertRaisesRegex(ValueError, "At least one sample"):
-            nlpl(GRAPH, LINEAR, QUADRATIC, spins[:0])
+            nlpl(GRAPH, spins[:0], linear=LINEAR, quadratic=QUADRATIC)
         with self.assertRaisesRegex(ValueError, "±1 values"):
-            nlpl(GRAPH, LINEAR, QUADRATIC, spins * 0.5)
+            nlpl(GRAPH, spins * 0.5, linear=LINEAR, quadratic=QUADRATIC)
         with self.assertRaisesRegex(ValueError, "±1 values"):
-            nlpl(GRAPH, LINEAR, QUADRATIC, spins.clone().fill_(torch.nan))
+            nlpl(GRAPH, spins.clone().fill_(torch.nan), linear=LINEAR, quadratic=QUADRATIC)
+
+
+class TestOwnBiases(unittest.TestCase):
+    """Biases that are left out are those of the graph module: a model is passed alone."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = GraphRestrictedBoltzmannMachine(GRAPH.nodes, GRAPH.edges).double()
+        cls.model.set_linear(LINEAR)
+        cls.model.set_quadratic(QUADRATIC)
+
+    def test_a_model_is_scored_under_its_own_biases(self):
+        torch.testing.assert_close(
+            nlpl(self.model, SPINS, reduction="none"),
+            nlpl(GRAPH, SPINS, linear=LINEAR, quadratic=QUADRATIC, reduction="none"),
+        )
+        # the value is differentiable in the parameters of the model: a training loss
+        self.model.zero_grad()
+        nlpl(self.model, SPINS).backward()
+        expected = torch.autograd.grad(
+            nlpl(GRAPH, SPINS, linear=(h := LINEAR.clone().requires_grad_()),
+                 quadratic=(J := QUADRATIC.clone().requires_grad_())),
+            (h, J),
+        )
+        torch.testing.assert_close(self.model.linear.grad, expected[0])
+        torch.testing.assert_close(self.model.quadratic.grad, expected[1])
+        with self.subTest("One of the biases given, the other the model's own"):
+            torch.testing.assert_close(
+                nlpl(self.model, SPINS, quadratic=2 * QUADRATIC),
+                nlpl(GRAPH, SPINS, linear=LINEAR, quadratic=2 * QUADRATIC),
+            )
+
+    def test_the_inverse_temperature_of_samples_of_a_model(self):
+        own = fit_inverse_temperature(self.model, SAMPLE)
+        explicit = fit_inverse_temperature(GRAPH, SAMPLE, linear=LINEAR, quadratic=QUADRATIC)
+        torch.testing.assert_close(own.beta, explicit.beta)
+        torch.testing.assert_close(own.beta_stderr, explicit.beta_stderr)
+        self.assertAlmostEqual(self.model.estimate_beta(SAMPLE), float(explicit.beta), places=12)
+        with self.subTest("One estimate per leading index, as one per submission to a sampler"):
+            batches = SAMPLE[:12].reshape(3, 4, 4)
+            fit = fit_inverse_temperature(self.model, batches)
+            self.assertEqual((3,), tuple(fit.beta.shape))
+            for b in range(3):
+                single = fit_inverse_temperature(self.model, batches[b])
+                torch.testing.assert_close(fit.beta[b], single.beta)
+
+    def test_a_graph_without_biases_needs_them(self):
+        with self.assertRaisesRegex(TypeError, "GraphIndex holds no linear biases of its own"):
+            nlpl(GRAPH, SPINS)
+        with self.assertRaisesRegex(TypeError, "GraphIndex holds no quadratic biases of its own"):
+            fit_inverse_temperature(GRAPH, SAMPLE, linear=LINEAR)
 
 
 class TestFitInverseTemperature(unittest.TestCase):
@@ -178,7 +230,7 @@ class TestFitInverseTemperature(unittest.TestCase):
         }
         for name, (linear, quadratic, spins) in cases.items():
             with self.subTest(name):
-                fit = fit_inverse_temperature(GRAPH, linear, quadratic, spins)
+                fit = fit_inverse_temperature(GRAPH, spins, linear=linear, quadratic=quadratic)
                 self.assertIsInstance(fit, InverseTemperatureFit)
                 self.assertEqual((), tuple(fit.beta.shape))
                 self.assertEqual(torch.float64, fit.beta.dtype)
@@ -187,8 +239,8 @@ class TestFitInverseTemperature(unittest.TestCase):
                 self.assertAlmostEqual(expected, float(fit.beta), places=10)
                 self.assertTrue(0 < float(fit.beta_stderr) < math.inf)
         with self.subTest("float32 biases and integer spins give the same estimate"):
-            fit = fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, SAMPLE)
-            fit32 = fit_inverse_temperature(GRAPH, LINEAR.float(), QUADRATIC.float(), SAMPLE.long())
+            fit = fit_inverse_temperature(GRAPH, SAMPLE, linear=LINEAR, quadratic=QUADRATIC)
+            fit32 = fit_inverse_temperature(GRAPH, SAMPLE.long(), linear=LINEAR.float(), quadratic=QUADRATIC.float())
             self.assertEqual(torch.float64, fit32.beta.dtype)
             torch.testing.assert_close(fit32.beta, fit.beta, rtol=1e-5, atol=1e-6)
 
@@ -204,7 +256,7 @@ class TestFitInverseTemperature(unittest.TestCase):
         # is sigmoid(beta) sigmoid(-beta) = (1 - t^2) / 4 = 3/16, so the standard error is
         # sqrt((1/4) / 4) / (3/16) = 4/3.
         spins = torch.tensor([[-1.0], [-1.0], [-1.0], [1.0]])
-        fit = fit_inverse_temperature(SINGLE, torch.tensor([0.5]), torch.zeros(0), spins)
+        fit = fit_inverse_temperature(SINGLE, spins, linear=torch.tensor([0.5]), quadratic=torch.zeros(0))
         torch.testing.assert_close(fit.beta, torch.tensor(math.log(3.0), dtype=torch.float64))
         torch.testing.assert_close(fit.beta_stderr, torch.tensor(4 / 3, dtype=torch.float64))
         self.assertTrue(bool(fit.converged))
@@ -213,32 +265,34 @@ class TestFitInverseTemperature(unittest.TestCase):
         # The deterministic sample at inverse temperature 1.7 is at 1.7 up to the rounding of its
         # counts; the standard error says what a random sample of that size would add
         cold = planted_sample(20000, beta=1.7)
-        fit = fit_inverse_temperature(GRAPH, PLANTED_LINEAR, PLANTED_QUADRATIC, cold)
+        fit = fit_inverse_temperature(GRAPH, cold, linear=PLANTED_LINEAR, quadratic=PLANTED_QUADRATIC)
         torch.testing.assert_close(fit.beta, torch.tensor(1.7, dtype=torch.float64), rtol=0, atol=1e-3)
         self.assertLess(float(fit.beta_stderr), 0.05)
         with self.subTest("The sample at unit inverse temperature"):
-            fit = fit_inverse_temperature(GRAPH, PLANTED_LINEAR, PLANTED_QUADRATIC, planted_sample(20000))
+            fit = fit_inverse_temperature(
+                GRAPH, planted_sample(20000), linear=PLANTED_LINEAR, quadratic=PLANTED_QUADRATIC
+            )
             torch.testing.assert_close(fit.beta, torch.tensor(1.0, dtype=torch.float64), rtol=0, atol=1e-3)
 
     def test_batched_models(self):
         linear = torch.stack([LINEAR, -LINEAR, PLANTED_LINEAR])
         quadratic = torch.stack([QUADRATIC, 2 * QUADRATIC, PLANTED_QUADRATIC])
         spins = torch.stack([SAMPLE, -SAMPLE, SAMPLE.flip(0)])
-        fit = fit_inverse_temperature(GRAPH, linear, quadratic, spins)
+        fit = fit_inverse_temperature(GRAPH, spins, linear=linear, quadratic=quadratic)
         for field in (fit.beta, fit.beta_stderr, fit.converged):
             self.assertEqual((3,), tuple(field.shape))
         for b in range(3):
-            single = fit_inverse_temperature(GRAPH, linear[b], quadratic[b], spins[b])
+            single = fit_inverse_temperature(GRAPH, spins[b], linear=linear[b], quadratic=quadratic[b])
             torch.testing.assert_close(fit.beta[b], single.beta)
             torch.testing.assert_close(fit.beta_stderr[b], single.beta_stderr)
             self.assertTrue(bool(fit.converged[b]))
         with self.subTest("Any batch shape"):
-            fit = fit_inverse_temperature(GRAPH, linear[:, None], quadratic[:, None], spins[:, None])
+            fit = fit_inverse_temperature(GRAPH, spins[:, None], linear=linear[:, None], quadratic=quadratic[:, None])
             self.assertEqual((3, 1), tuple(fit.beta.shape))
         with self.subTest("Unbatched biases give one estimate per leading index of the spins"):
-            fit = fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, spins)
+            fit = fit_inverse_temperature(GRAPH, spins, linear=LINEAR, quadratic=QUADRATIC)
             self.assertEqual((3,), tuple(fit.beta.shape))
-            single = fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, spins[2])
+            single = fit_inverse_temperature(GRAPH, spins[2], linear=LINEAR, quadratic=QUADRATIC)
             torch.testing.assert_close(fit.beta[2], single.beta)
 
     def test_limits(self):
@@ -247,21 +301,21 @@ class TestFitInverseTemperature(unittest.TestCase):
         # leaves beta unidentifiable
         linear, quadratic = torch.tensor([0.5]), torch.zeros(0)
         with self.subTest("No excitation: zero temperature"):
-            fit = fit_inverse_temperature(SINGLE, linear, quadratic, -torch.ones(3, 1))
+            fit = fit_inverse_temperature(SINGLE, -torch.ones(3, 1), linear=linear, quadratic=quadratic)
             self.assertEqual(math.inf, float(fit.beta))
             self.assertTrue(math.isnan(float(fit.beta_stderr)))
             self.assertTrue(bool(fit.converged))
         with self.subTest("No relaxed spin: the opposite limit"):
-            fit = fit_inverse_temperature(SINGLE, linear, quadratic, torch.ones(3, 1))
+            fit = fit_inverse_temperature(SINGLE, torch.ones(3, 1), linear=linear, quadratic=quadratic)
             self.assertEqual(-math.inf, float(fit.beta))
             self.assertTrue(math.isnan(float(fit.beta_stderr)))
             self.assertTrue(bool(fit.converged))
         with self.subTest("No field: unidentifiable"):
             with self.assertRaisesRegex(ValueError, "unidentifiable"):
-                fit_inverse_temperature(SINGLE, torch.zeros(1), quadratic, torch.ones(3, 1))
+                fit_inverse_temperature(SINGLE, torch.ones(3, 1), linear=torch.zeros(1), quadratic=quadratic)
         with self.subTest("Limits and finite estimates coexist in a batch"):
             spins = torch.tensor([[[-1.0], [-1.0]], [[-1.0], [1.0]]])
-            fit = fit_inverse_temperature(SINGLE, linear.expand(2, 1), quadratic.expand(2, 0), spins)
+            fit = fit_inverse_temperature(SINGLE, spins, linear=linear.expand(2, 1), quadratic=quadratic.expand(2, 0))
             torch.testing.assert_close(fit.beta, torch.tensor([math.inf, 0.0], dtype=torch.float64))
             # The scores -1/2 and 1/2 at beta = 0 have variance 1/2 and the curvature is 1/4
             torch.testing.assert_close(
@@ -270,28 +324,30 @@ class TestFitInverseTemperature(unittest.TestCase):
             self.assertEqual([True, True], fit.converged.tolist())
 
     def test_options(self):
-        fit = fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, SAMPLE)
+        fit = fit_inverse_temperature(GRAPH, SAMPLE, linear=LINEAR, quadratic=QUADRATIC)
         with self.subTest("Chunking does not change the estimate"):
             for sample_chunk in (7, None):
-                chunked = fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, SAMPLE, sample_chunk=sample_chunk)
+                chunked = fit_inverse_temperature(
+                    GRAPH, SAMPLE, linear=LINEAR, quadratic=QUADRATIC, sample_chunk=sample_chunk
+                )
                 torch.testing.assert_close(chunked.beta, fit.beta)
                 torch.testing.assert_close(chunked.beta_stderr, fit.beta_stderr)
         with self.subTest("The scatter path gives the same estimate"):
-            scattered = fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, SAMPLE, dense=False)
+            scattered = fit_inverse_temperature(GRAPH, SAMPLE, linear=LINEAR, quadratic=QUADRATIC, dense=False)
             torch.testing.assert_close(scattered.beta, fit.beta)
             torch.testing.assert_close(scattered.beta_stderr, fit.beta_stderr)
         with self.subTest("A single Newton step is the moment estimate, and is not converged"):
             # From zero, the first step is -2 sum(eps) / sum(eps ** 2) over the excitation energies
             moment = -2 * EXCITATIONS.sum() / EXCITATIONS.square().sum()
-            one_step = fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, SPINS, max_iter=1)
+            one_step = fit_inverse_temperature(GRAPH, SPINS, linear=LINEAR, quadratic=QUADRATIC, max_iter=1)
             torch.testing.assert_close(one_step.beta, moment)
             self.assertFalse(bool(one_step.converged))
         with self.subTest("A single configuration has no standard error"):
-            single = fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, SPINS[:1])
+            single = fit_inverse_temperature(GRAPH, SPINS[:1], linear=LINEAR, quadratic=QUADRATIC)
             self.assertTrue(math.isnan(float(single.beta_stderr)))
         for kwargs in (dict(max_iter=0), dict(tolerance=0.0), dict(tolerance=math.inf), dict(sample_chunk=0)):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
-                fit_inverse_temperature(GRAPH, LINEAR, QUADRATIC, SAMPLE, **kwargs)
+                fit_inverse_temperature(GRAPH, SAMPLE, linear=LINEAR, quadratic=QUADRATIC, **kwargs)
 
 
 class TestFitPseudolikelihood(unittest.TestCase):
@@ -309,16 +365,16 @@ class TestFitPseudolikelihood(unittest.TestCase):
             self.assertLessEqual(fit.grad_inf_norm, 1e-7)
             self.assertGreater(fit.n_iterations, 0)
             self.assertGreaterEqual(fit.n_function_evals, fit.n_iterations)
-            value = nlpl(GRAPH, fit.linear, fit.quadratic, self.spins)
+            value = nlpl(GRAPH, self.spins, linear=fit.linear, quadratic=fit.quadratic)
             self.assertAlmostEqual(float(value), fit.nlpl, places=12)
             self.assertEqual(torch.float64, fit.linear.dtype)
             self.assertEqual(torch.float64, fit.quadratic.dtype)
         with self.subTest("The estimate is stationary along its own ray"):
             # Up to the precision of the joint fit: a gradient of 1e-7 moves the root by ~1e-7
-            own = fit_inverse_temperature(GRAPH, fit.linear, fit.quadratic, self.spins)
+            own = fit_inverse_temperature(GRAPH, self.spins, linear=fit.linear, quadratic=fit.quadratic)
             self.assertAlmostEqual(1.0, float(own.beta), places=6)
             tight = fit_pseudolikelihood(GRAPH, self.spins, tolerance_grad=1e-10)
-            own = fit_inverse_temperature(GRAPH, tight.linear, tight.quadratic, self.spins)
+            own = fit_inverse_temperature(GRAPH, self.spins, linear=tight.linear, quadratic=tight.quadratic)
             self.assertAlmostEqual(1.0, float(own.beta), places=7)
 
     def test_recovers_planted_biases(self):
@@ -332,11 +388,11 @@ class TestFitPseudolikelihood(unittest.TestCase):
             fit = fit_pseudolikelihood(GRAPH, cold)
             torch.testing.assert_close(fit.linear, 2 * PLANTED_LINEAR, rtol=0, atol=1e-2)
             torch.testing.assert_close(fit.quadratic, 2 * PLANTED_QUADRATIC, rtol=0, atol=1e-2)
-            against_planted = fit_inverse_temperature(GRAPH, PLANTED_LINEAR, PLANTED_QUADRATIC, cold)
+            against_planted = fit_inverse_temperature(GRAPH, cold, linear=PLANTED_LINEAR, quadratic=PLANTED_QUADRATIC)
             torch.testing.assert_close(
                 against_planted.beta, torch.tensor(2.0, dtype=torch.float64), rtol=0, atol=1e-3
             )
-            own = fit_inverse_temperature(GRAPH, fit.linear, fit.quadratic, cold)
+            own = fit_inverse_temperature(GRAPH, cold, linear=fit.linear, quadratic=fit.quadratic)
             self.assertAlmostEqual(1.0, float(own.beta), places=6)
 
     def test_degenerate_data(self):

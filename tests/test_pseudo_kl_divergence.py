@@ -92,18 +92,31 @@ class TestPseudoKLDivergenceLoss(unittest.TestCase):
 
         torch.testing.assert_close(out, ref)
 
+    def test_the_prior_comes_first(self):
+        """A tensor in the place of the prior, as in the argument order of earlier releases,
+        is refused with the order of the arguments."""
+        bm = UnitLinearBiasObjective()
+        spins, logits, samples = torch.ones(2, 3), torch.zeros(2, 3), torch.ones(4, 3)
+        with self.assertRaisesRegex(TypeError, r"\(boltzmann_machine, spins, logits, samples\)"):
+            pseudo_kl_divergence_loss(spins, logits, samples, bm)
+        positional = pseudo_kl_divergence_loss(bm, spins, logits, samples)
+        keywords = pseudo_kl_divergence_loss(
+            spins=spins, logits=logits, samples=samples, boltzmann_machine=bm
+        )
+        torch.testing.assert_close(positional, keywords)
+
     def test_supports_3d_spins(self):
-        """Support 3D spins of shape (batch_size, n_samples, n_spins) as documented."""
+        """Support 3D spins of shape (batch_size, num_samples, n_spins) as documented."""
         bm = UnitLinearBiasObjective()
 
-        batch_size, n_samples, n_spins = 3, 5, 4
+        batch_size, num_samples, n_spins = 3, 5, 4
         logits = torch.zeros(batch_size, n_spins)
         # Zero logits are used in the 3D shape test to keep the entropy term simple and stable (p = 0.5),
         # allowing the test to focus purely on documented shape support; nonzero values are covered in the
         # 2D numerical correctness test.
 
-        # spins: (batch_size, n_samples, n_spins)
-        spins_data = torch.ones(batch_size, n_samples, n_spins)
+        # spins: (batch_size, num_samples, n_spins)
+        spins_data = torch.ones(batch_size, num_samples, n_spins)
         spins_model = torch.zeros(batch_size, n_spins)
 
         out = pseudo_kl_divergence_loss(
@@ -135,7 +148,7 @@ class TestPseudoKLDivergenceLoss(unittest.TestCase):
         # P(s = +1) = sigmoid(logit) so that E[s] = 2 sigmoid(logit) - 1 = tanh(logit / 2)
         expected_spins = torch.tanh(logits / 2)
         samples = torch.ones(1, 3)  # the negative phase does not depend on the encoder
-        loss = pseudo_kl_divergence_loss(expected_spins, logits, samples, bm)
+        loss = pseudo_kl_divergence_loss(bm, expected_spins, logits, samples)
         grad_pseudo, = torch.autograd.grad(loss, logits)
 
         states = 1.0 - 2.0 * torch.tensor(
@@ -205,10 +218,10 @@ def bit_encoder(x: torch.Tensor) -> torch.Tensor:
     return x * 40 - 20
 
 
-def sign_map(logits: torch.Tensor, n_samples: int) -> torch.Tensor:
+def sign_map(logits: torch.Tensor, num_samples: int) -> torch.Tensor:
     """A deterministic straight-through discretisation: the signs of the logits, repeated."""
     spins = torch.sign(logits) - logits.detach() + logits
-    return spins.unsqueeze(1).expand(-1, n_samples, *logits.shape[1:])
+    return spins.unsqueeze(1).expand(-1, num_samples, *logits.shape[1:])
 
 
 class TestDiscreteAutoencoderObjectives(unittest.TestCase):
@@ -222,9 +235,9 @@ class TestDiscreteAutoencoderObjectives(unittest.TestCase):
         prior = GRBM((0, 1), [(0, 1)], linear={0: 0.1, 1: -0.2}, quadratic={(0, 1): -1.2})
 
         logits = encoder(CORNERS)
-        spins = sign_map(logits, n_samples=3)
+        spins = sign_map(logits, num_samples=3)
         reconstruction = F.mse_loss(decoder(spins), CORNERS.unsqueeze(1).expand(-1, 3, -1))
-        kl = pseudo_kl_divergence_loss(spins, logits, SPINS, prior)
+        kl = pseudo_kl_divergence_loss(prior, spins, logits, SPINS)
         (reconstruction + 0.1 * kl).backward()
         parameters = [*encoder.named_parameters(), *decoder.named_parameters(),
                       *prior.named_parameters()]
@@ -235,7 +248,7 @@ class TestDiscreteAutoencoderObjectives(unittest.TestCase):
 
         with self.subTest("The maximum mean discrepancy also reaches the encoder"):
             encoder.zero_grad()
-            spins = sign_map(encoder(CORNERS), n_samples=1)
+            spins = sign_map(encoder(CORNERS), num_samples=1)
             mmd_loss(spins.flatten(1), SPINS)[0].backward()
             self.assertTrue(torch.any(encoder.weight.grad != 0))
 
@@ -250,7 +263,7 @@ class TestDiscreteAutoencoderObjectives(unittest.TestCase):
         torch.testing.assert_close(spins, SPINS.unsqueeze(1))
         samples = DimodSampler(prior, ExactSolver()).sample()
         self.assertEqual((4, 2), tuple(samples.shape))
-        loss = pseudo_kl_divergence_loss(spins, logits, samples, prior)
+        loss = pseudo_kl_divergence_loss(prior, spins, logits, samples)
         for grad in torch.autograd.grad(loss, list(prior.parameters())):
             torch.testing.assert_close(grad, torch.zeros_like(grad))
 

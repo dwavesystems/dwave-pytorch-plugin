@@ -14,6 +14,7 @@
 
 import copy
 import itertools
+import math
 import pickle
 import unittest
 
@@ -99,6 +100,7 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
         self.assertEqual(0, bm.n_hidden)
         self.assertTupleEqual(bm.visible_nodes, tuple(self.nodes))
         self.assertFalse(bm.connected_hidden)
+        self.assertTrue(bm.connected_visible)
         self.assertIn("n_nodes=4, n_edges=4, n_hidden=0", repr(bm))
 
         with self.subTest("Quadratic biases are stored per edge, in the order of the edges"):
@@ -118,6 +120,27 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
             bm = GRBM(self.nodes, self.edges, None, {"a": w1}, {("c", "b"): w2})
             self.assertAlmostEqual(bm.linear[2].item(), w1, 2)
             self.assertAlmostEqual(bm.quadratic[3].item(), w2, 2)
+
+        with self.subTest("Constructor weights as tensors, in the order of nodes and edges"):
+            linear = torch.tensor([0.5, -1.5, 2.5, -3.5], dtype=torch.float64)
+            quadratic = torch.tensor([1, 2, 3, 4])
+            bm = GRBM(self.nodes, self.edges, linear=linear, quadratic=quadratic)
+            torch.testing.assert_close(bm.linear, linear.float())
+            torch.testing.assert_close(bm.quadratic, quadratic.float())
+            self.assertTrue(bm.linear.requires_grad and bm.quadratic.requires_grad)
+
+        with self.subTest("An infinite initial temperature starts every bias at zero"):
+            bm = GRBM(self.nodes, self.edges, init_temperature=math.inf)
+            self.assertFalse(bm.quadratic.any() or bm.linear.any())
+
+        with self.subTest("Edges among the visible and among the hidden units"):
+            # hidden a: every edge but (b, c) has a hidden endpoint; hidden b and c are adjacent
+            hidden_a = GRBM(self.nodes, self.edges, hidden_nodes=["a"])
+            self.assertEqual((hidden_a.connected_hidden, hidden_a.connected_visible), (False, True))
+            star = GRBM(self.nodes, self.edges[:3], hidden_nodes=["a"])
+            self.assertEqual((star.connected_hidden, star.connected_visible), (False, False))
+            hidden_bc = GRBM(self.nodes, self.edges, hidden_nodes=["b", "c"])
+            self.assertEqual((hidden_bc.connected_hidden, hidden_bc.connected_visible), (True, True))
 
     def test_public_parameters_and_buffers(self):
         bm = GRBM([0, 1, 2], [(0, 1), (1, 2)], hidden_nodes=[2])
@@ -236,6 +259,35 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Node 'z' is not in the model"):
             self.bm.set_linear({"z": 1.0})
         self.bm.set_linear({})
+
+    def test_set_biases_from_tensors(self):
+        # A tensor holds the bias of every node or edge, in their order, and is cast to the
+        # dtype of the parameter it is copied into, which stays the same leaf
+        linear, quadratic = self.bm.linear, self.bm.quadratic
+        self.bm.set_linear(torch.tensor([4.0, 3.0, 2.0, 1.0], dtype=torch.float64))
+        self.bm.set_quadratic(torch.tensor([9, 8, 7, 6]))
+        self.assertIs(self.bm.linear, linear)
+        self.assertIs(self.bm.quadratic, quadratic)
+        torch.testing.assert_close(self.bm.linear, torch.tensor([4.0, 3.0, 2.0, 1.0]))
+        torch.testing.assert_close(self.bm.quadratic, torch.tensor([9.0, 8.0, 7.0, 6.0]))
+        with self.assertRaisesRegex(ValueError, r"Expected 4 linear biases \(one per node\)"):
+            self.bm.set_linear(torch.zeros(3))
+        with self.assertRaisesRegex(ValueError, r"Expected 4 quadratic biases \(one per edge\)"):
+            self.bm.set_quadratic(torch.zeros(4, 4))
+        torch.testing.assert_close(self.bm.quadratic, torch.tensor([9.0, 8.0, 7.0, 6.0]))
+
+        with self.subTest("A matrix of couplings is read at the edges"):
+            # nodes d b a c: the couplings of a tensor indexed like the nodes
+            matrix = torch.arange(16.0).reshape(4, 4)
+            matrix = matrix + matrix.T
+            self.bm.set_quadratic(self.bm.quadratic_from_matrix(matrix))
+            # edges ab ac ad bc at (1, 2), (2, 3), (0, 2), (1, 3)
+            expected = torch.stack([matrix[1, 2], matrix[2, 3], matrix[0, 2], matrix[1, 3]])
+            torch.testing.assert_close(self.bm.quadratic, expected)
+            on_edges = torch.zeros(4, 4)
+            for (i, j), value in zip(((1, 2), (2, 3), (0, 2), (1, 3)), expected.tolist()):
+                on_edges[i, j] = on_edges[j, i] = value
+            torch.testing.assert_close(self.bm.quadratic_matrix(), on_edges)
 
     # ------------------------------------------------------------------ energies --------------
 
@@ -406,7 +458,7 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
                 model.fit_pseudolikelihood(spins, sample_chunk=0)
             ridge = model.fit_pseudolikelihood(spins, l2=0.1)
             self.assertLess(float(ridge.quadratic.norm()), float(fit.quadratic.norm()))
-        with self.subTest("A model with hidden units cannot be fitted"):
+        with self.subTest("A model with hidden units cannot be fitted (pseudolikelihood)"):
             hidden = GRBM(self.nodes, self.edges, hidden_nodes=["c"])
             with self.assertRaisesRegex(ValueError, "hidden units"):
                 hidden.fit_pseudolikelihood(spins)
@@ -452,14 +504,21 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
         # d/ds of the average energy is the effective field divided by the number of observations
         torch.testing.assert_close(s_observed.grad, model.effective_field(s_observed.detach()) / 15)
 
-    def test_quasi_objective_requires_complete_spins(self):
-        # Data of a model with hidden units is completed (conditional_expectation or
-        # TorchSampler.complete) before it is passed to the objective.
+    def test_quasi_objective_takes_complete_spins_or_observations(self):
+        # An argument holds complete configurations (one column per node) or observations of the
+        # visible units (one column per visible node), told apart by their trailing dimension
         bm = GRBM(self.nodes, self.edges, hidden_nodes=["d"])
-        with self.assertRaisesRegex(ValueError, "trailing dimension 4"):
-            bm.quasi_objective(torch.ones(1, 3), torch.ones(1, 4))
-        with self.assertRaisesRegex(ValueError, "trailing dimension 4"):
-            bm.quasi_objective(torch.ones(1, 4), torch.ones(1, 3))
+        for bad in ((torch.ones(1, 2), torch.ones(1, 4)), (torch.ones(1, 4), torch.ones(1, 5))):
+            with self.assertRaisesRegex(ValueError, "trailing dimension 4"):
+                bm.quasi_objective(*bad)
+        observations, complete = randspins(5, 3, seed=1), randspins(6, 4, seed=2)
+        for s_data, s_model in itertools.product((observations, complete), repeat=2):
+            self.assertEqual((), tuple(bm.quasi_objective(s_data, s_model).shape))
+        with self.subTest("Observations need hidden units that are not adjacent"):
+            connected = GRBM(self.nodes, self.edges, hidden_nodes=["b", "c"])
+            with self.assertRaisesRegex(ValueError, "edges between hidden units"):
+                connected.quasi_objective(torch.ones(1, 2), torch.ones(1, 4))
+            self.assertEqual((), tuple(connected.quasi_objective(complete, complete).shape))
 
     # ------------------------------------------------------------------ hidden units ----------
 
@@ -618,6 +677,95 @@ class TestGraphRestrictedBoltzmannMachine(unittest.TestCase):
             model.quadratic.grad,
             expected_second[model.edge_idx_i, model.edge_idx_j] - second_model,
         )
+
+    def test_free_energy(self):
+        # hidden units 4, 5, 6 of a random model whose visible units are coupled to each other;
+        # the free energy of an observation is -log of the sum over the hidden states of
+        # exp(-beta E)
+        model = random_model(7, 0.6, n_hidden=3, seed=8)
+        self.assertTrue(model.connected_visible and not model.connected_hidden)
+        observations = randspins(5, 4, seed=9)
+        hidden_states = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=3)))
+
+        def enumerated(beta: float) -> torch.Tensor:
+            full = torch.zeros(5, 8, 7)
+            full[:, :, model.visible_idx] = observations[:, None, :]
+            full[:, :, model.hidden_idx] = hidden_states[None, :, :]
+            return -torch.logsumexp(-beta * model(full), 1)
+
+        with torch.no_grad():
+            torch.testing.assert_close(model.free_energy(observations), enumerated(1.0))
+            torch.testing.assert_close(model.free_energy(observations, 0.3), enumerated(0.3))
+
+            with self.subTest("Leading dimensions, and one inverse temperature per row"):
+                stacked = observations.reshape(5, 1, 4).expand(5, 2, 4)
+                betas = torch.tensor([1.0, 0.3])
+                expected = torch.stack([enumerated(1.0), enumerated(0.3)], 1)
+                torch.testing.assert_close(model.free_energy(stacked, betas), expected)
+
+            with self.subTest("The free energies of all observations sum to the partition function"):
+                every = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=4)))
+                states = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=7)))
+                torch.testing.assert_close(
+                    torch.logsumexp(-model.free_energy(every), 0), torch.logsumexp(-model(states), 0)
+                )
+
+            with self.subTest("The free energy of a fully visible model is its energy"):
+                visible = random_model(5, 0.7, seed=3)
+                spins = randspins(6, 5, seed=4)
+                torch.testing.assert_close(visible.free_energy(spins), visible(spins))
+                torch.testing.assert_close(visible.free_energy(spins, 0.5), 0.5 * visible(spins))
+
+        with self.subTest("Its gradient is the expectation of the statistics over the hidden units"):
+            model.free_energy(observations).sum().backward()
+            completed = model.conditional_expectation(model.pad_visible(observations))
+            mean, second = model.sufficient_statistics(completed)
+            torch.testing.assert_close(model.linear.grad, 5 * mean)
+            torch.testing.assert_close(model.quadratic.grad, 5 * second)
+
+        with self.subTest("Validation"):
+            with self.assertRaisesRegex(ValueError, "trailing dimension 4"):
+                model.free_energy(torch.ones(2, 7))
+            connected = random_model(7, 1.0, n_hidden=3, seed=8, connect_hidden=True)
+            with self.assertRaisesRegex(ValueError, "edges between hidden units"):
+                connected.free_energy(torch.ones(2, 4))
+
+    def test_quasi_objective_of_observations_matches_enumeration(self):
+        # Observations enter the objective with their free energies: the gradient is the exact
+        # expectation of the sufficient statistics over the hidden units, that of the data
+        # completed with conditional expectations
+        model = random_model(7, 0.6, n_hidden=3, seed=8)
+        s_observed = randspins(5, 4, seed=9)
+        s_model = randspins(6, 7, seed=10)
+        objective = model.quasi_objective(s_observed, s_model)
+        torch.testing.assert_close(
+            objective, model.free_energy(s_observed).mean() - model(s_model).mean()
+        )
+        objective.backward()
+        gradients = model.linear.grad.clone(), model.quadratic.grad.clone()
+        model.zero_grad()
+        s_data = model.conditional_expectation(model.pad_visible(s_observed))
+        model.quasi_objective(s_data, s_model).backward()
+        torch.testing.assert_close(gradients[0], model.linear.grad)
+        torch.testing.assert_close(gradients[1], model.quadratic.grad)
+
+        with self.subTest("Observations drawn from the model: the hidden units are summed out"):
+            model.zero_grad()
+            v_model = s_model[:, model.visible_idx]
+            model.quasi_objective(s_observed, v_model).backward()
+            mean_data, second_data = model.sufficient_statistics(s_data)
+            mean_model, second_model = model.sufficient_statistics(
+                model.conditional_expectation(model.pad_visible(v_model))
+            )
+            torch.testing.assert_close(model.linear.grad, mean_data - mean_model)
+            torch.testing.assert_close(model.quadratic.grad, second_data - second_model)
+
+        with self.subTest("Gradients flow to the observations"):
+            s_observed = s_observed.clone().requires_grad_()
+            model.quasi_objective(s_observed, s_model).backward()
+            padded = model.pad_visible(s_observed.detach())
+            fields = model.effective_field(model.conditional_expectation(padded))
+            torch.testing.assert_close(s_observed.grad, fields[:, model.visible_idx].detach() / 5)
 
     def test_quasi_objective_gradient_connected_hidden_units(self):
         bm = GRBM([1, 2, 3],

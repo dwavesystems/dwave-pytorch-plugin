@@ -27,7 +27,10 @@ samples of the model, unlike the log likelihood, whose gradient needs equilibriu
 minimizer is a consistent estimator of the biases of a fully visible model, at some loss of
 statistical efficiency relative to maximum likelihood.
 
-Three functions share the objective:
+Three functions share the objective. Each takes the graph of the models first and the spins
+second; the biases are the keyword arguments ``linear`` and ``quadratic`` and default to the
+graph module's own, so a :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`
+is passed alone, ``negative_log_pseudolikelihood(model, spins)``.
 
 * :func:`negative_log_pseudolikelihood` evaluates it under given biases, for a single model or
   a batch of models and differentiably in the biases, as a training loss or a diagnostic.
@@ -107,6 +110,17 @@ def _dense_is_cheaper(graph: GraphIndex, dtype: torch.dtype) -> bool:
     return graph.n_nodes <= 256 or graph.n_nodes ** 2 <= crossover * graph.n_edges
 
 
+def _biases(
+    graph: GraphIndex, linear: torch.Tensor | None, quadratic: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The given biases, with the graph module's own in place of those left out."""
+    if linear is None:
+        linear = graph._own("linear")
+    if quadratic is None:
+        quadratic = graph._own("quadratic")
+    return linear, quadratic
+
+
 def _couplings(
     graph: GraphIndex, linear: torch.Tensor, quadratic: torch.Tensor, dense: bool | None
 ) -> dict[str, torch.Tensor]:
@@ -126,13 +140,14 @@ def _couplings(
 
 def negative_log_pseudolikelihood(
     graph: GraphIndex,
-    linear: torch.Tensor,
-    quadratic: torch.Tensor,
     spins: torch.Tensor,
+    *,
+    linear: torch.Tensor | None = None,
+    quadratic: torch.Tensor | None = None,
     reduction: Literal["mean", "sum", "none"] = "mean",
     dense: bool | None = None,
 ) -> torch.Tensor:
-    r"""Negative log-pseudolikelihood of spins under the Ising models of given biases.
+    r"""Negative log-pseudolikelihood of spins under Ising models on a graph.
 
     The negative log-pseudolikelihood of a configuration is the sum over the nodes of the
     negative log probability of each spin given all the others,
@@ -148,14 +163,17 @@ def negative_log_pseudolikelihood(
     whole sample are materialized at once, so chunk a large sample externally.
 
     Args:
-        graph (GraphIndex): The graph of the models.
-        linear (torch.Tensor): Linear biases of shape ``(*batch, n_nodes)``, or ``(n_nodes,)``
-            for a single model.
-        quadratic (torch.Tensor): Quadratic biases of the edges of shape ``(*batch, n_edges)``,
-            or ``(n_edges,)``, in the order of the graph's edges.
+        graph (GraphIndex): The graph of the models; a model, such as a
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`, to score spins
+            under its own biases.
         spins (torch.Tensor): ``±1`` configurations of shape ``(*batch, M, n_nodes)``, ``M`` per
             model, with one column per node in the order of the graph's nodes; or of any shape
             ``(..., M, n_nodes)`` for a single model.
+        linear (torch.Tensor, optional): Linear biases of shape ``(*batch, n_nodes)``, or
+            ``(n_nodes,)`` for a single model. Defaults to ``None``, the graph module's own.
+        quadratic (torch.Tensor, optional): Quadratic biases of the edges of shape
+            ``(*batch, n_edges)``, or ``(n_edges,)``, in the order of the graph's edges. Defaults
+            to ``None``, the graph module's own.
         reduction (str): ``"mean"`` (default) or ``"sum"`` over the ``M`` configurations of
             each model, or ``"none"`` for the value of every configuration.
         dense (bool, optional): Whether to evaluate the effective fields by the dense product
@@ -166,6 +184,7 @@ def negative_log_pseudolikelihood(
             in float64 and 1500 times in other dtypes.
 
     Raises:
+        TypeError: If biases are left out and the graph module holds none of its own.
         ValueError: If the biases do not hold one bias per node and per edge or are not batched
             alike, ``spins`` are not ``±1`` values of the shape above, or ``reduction`` is not
             recognized.
@@ -176,6 +195,7 @@ def negative_log_pseudolikelihood(
     """
     if reduction not in ("mean", "sum", "none"):
         raise ValueError(f'reduction must be "mean", "sum" or "none", got {reduction!r}.')
+    linear, quadratic = _biases(graph, linear, quadratic)
     graph.validate_spins(spins, graph.validate_biases(linear, quadratic))
     spins = spins.to(device=linear.device, dtype=linear.dtype)
     # The conditional probability of a spin is the sigmoid of minus its excitation energy, so
@@ -454,17 +474,17 @@ def _excitation_energies(
 
 def fit_inverse_temperature(
     graph: GraphIndex,
-    linear: torch.Tensor,
-    quadratic: torch.Tensor,
     spins: torch.Tensor,
     *,
+    linear: torch.Tensor | None = None,
+    quadratic: torch.Tensor | None = None,
     max_iter: int = 100,
     tolerance: float = 1e-10,
     sample_chunk: int | None = 2048,
     dense: bool | None = None,
 ) -> InverseTemperatureFit:
-    r"""Estimate the inverse temperature at which spins were sampled from the models of given
-    biases, by maximum pseudolikelihood.
+    r"""Estimate the inverse temperature at which spins were sampled from Ising models on a
+    graph, by maximum pseudolikelihood.
 
     The biases are held fixed as the reference Hamiltonian :math:`E^*` of each model and the
     single scale :math:`\beta` of the family :math:`P_\beta(s) \propto \exp\{-\beta E^*(s)\}`,
@@ -494,13 +514,15 @@ def fit_inverse_temperature(
     chain that has not equilibrated, :math:`\beta` measures the rate of single-spin excitations
     relative to :math:`E^*`, an *effective* inverse temperature, which is the quantity that
     decides how a model trained on such samples is to be rescaled before it is programmed: its
-    reciprocal is the ``prefactor`` of a :class:`~dwave.plugins.torch.samplers.DimodSampler`. A
-    negative estimate says that the spins are anti-aligned with their fields, usually a sign
-    convention error upstream.
+    reciprocal is the ``prefactor`` of a :class:`~dwave.plugins.torch.samplers.DimodSampler`. An
+    effective inverse temperature, even of 1, does not show that the spins follow the
+    distribution of the model. A negative estimate says that the spins are anti-aligned with
+    their fields, usually a sign convention error upstream.
 
     The excitation energies do not depend on :math:`\beta`, so one pass over the sample builds
     them, one float64 tensor of the shape of ``spins`` plus ``sample_chunk``-bounded
-    intermediates, and every later step is an elementwise pass over that tensor. The derivative
+    intermediates, and every later step is an elementwise pass over that tensor; backends
+    without float64, such as Apple's MPS, are not supported. The derivative
     :math:`\mathrm{NLPL}'(\beta) = \frac{1}{M} \sum \epsilon\, \sigma(\beta \epsilon)` is
     increasing in :math:`\beta`, and Newton's method with the analytic curvature finds its zero
     from :math:`\beta = 0`, where the first step is the moment estimate
@@ -542,14 +564,18 @@ def fit_inverse_temperature(
     effective sample size.
 
     Args:
-        graph (GraphIndex): The graph of the models.
-        linear (torch.Tensor): Linear biases of shape ``(*batch, n_nodes)``, or ``(n_nodes,)``
-            for a single model.
-        quadratic (torch.Tensor): Quadratic biases of the edges of shape ``(*batch, n_edges)``,
-            or ``(n_edges,)``, in the order of the graph's edges.
+        graph (GraphIndex): The graph of the models; a model, such as a
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`, to estimate
+            the inverse temperature of spins sampled from its own biases.
         spins (torch.Tensor): ``±1`` configurations of shape ``(*batch, M, n_nodes)``, ``M`` per
             model, with one column per node in the order of the graph's nodes; or of any shape
-            ``(..., M, n_nodes)`` for a single model, one estimate per leading index.
+            ``(..., M, n_nodes)`` for a single model, one estimate per leading index, such as
+            one per submission to a sampler.
+        linear (torch.Tensor, optional): Linear biases of shape ``(*batch, n_nodes)``, or
+            ``(n_nodes,)`` for a single model. Defaults to ``None``, the graph module's own.
+        quadratic (torch.Tensor, optional): Quadratic biases of the edges of shape
+            ``(*batch, n_edges)``, or ``(n_edges,)``, in the order of the graph's edges. Defaults
+            to ``None``, the graph module's own.
         max_iter (int): Maximum Newton updates. Defaults to 100.
         tolerance (float): Relative stopping tolerance on ``beta``. Defaults to 1e-10.
         sample_chunk (int, optional): Rows per chunk while building the excitation energies and
@@ -563,6 +589,7 @@ def fit_inverse_temperature(
             in float64 and 1500 times in other dtypes.
 
     Raises:
+        TypeError: If biases are left out and the graph module holds none of its own.
         ValueError: If the biases do not hold one bias per node and per edge or are not batched
             alike, ``spins`` are not ``±1`` values of the shape above, an option is invalid, or
             the effective fields of some model vanish on every configuration of its sample, so
@@ -572,6 +599,7 @@ def fit_inverse_temperature(
         InverseTemperatureFit: The estimates, their standard errors and convergence flags, of
         shape ``spins.shape[:-2]``, in ``torch.float64`` on the device of the biases.
     """
+    linear, quadratic = _biases(graph, linear, quadratic)
     graph.validate_spins(spins, graph.validate_biases(linear, quadratic))
     _validate_chunk(sample_chunk)
     if max_iter < 1:

@@ -68,7 +68,7 @@ def mean_estimated_gradient(linear, quadratic, statistic, n_samples, weights, *i
     sets, idx = sample_sets(n_samples)
     with torch.no_grad():
         probabilities = torch.softmax(-GRAPH.energy(STATES, linear, quadratic), 0)[idx].prod(-1)
-    values = expectation(GRAPH, linear, quadratic, sets, statistic, *inputs) @ weights
+    values = expectation(GRAPH, sets, statistic, *inputs, linear=linear, quadratic=quadratic) @ weights
     return torch.autograd.grad((probabilities * values).sum(), (linear, quadratic))
 
 
@@ -187,6 +187,27 @@ class TestSquaredMMD(unittest.TestCase):
             torch.testing.assert_close(weighted[:, 1:], values[:, 1:] * 0 + statistic(batch, REFERENCE)[:, 1:])
             torch.testing.assert_close(weighted[:, 0], statistic(batch, REFERENCE)[:, 1:] @ alpha)
 
+    def test_two_dtypes_are_scored_in_the_wider_one(self):
+        # float32 samples of a model against a float64 reference and float64 kernel weights
+        spins = randspins(2, 6, 3, seed=7)
+        self.assertEqual(torch.float32, spins.dtype)
+        alpha = torch.tensor([0.5, 0.2, 0.3], dtype=torch.float64)
+        for statistic in (SquaredMMD(), SquaredMMD(alpha)):
+            with self.subTest(alpha=statistic.alpha):
+                value = statistic(spins, REFERENCE)
+                self.assertEqual(torch.float64, value.dtype)
+                torch.testing.assert_close(value, statistic(spins.double(), REFERENCE))
+                torch.testing.assert_close(
+                    statistic.leave_one_out(spins, REFERENCE),
+                    statistic.leave_one_out(spins.double(), REFERENCE),
+                )
+        with self.subTest("Through `expectation`, to the float32 biases of a model"):
+            model = GRBM(GRAPH.nodes, GRAPH.edges)
+            value = expectation(model, spins[0], SquaredMMD(alpha), REFERENCE)
+            value[0].backward()
+            self.assertEqual(torch.float32, model.quadratic.grad.dtype)
+            self.assertTrue(bool(torch.isfinite(model.quadratic.grad).all()))
+
     def test_leave_one_out(self):
         spins = randspins(2, 6, 3, seed=6).double()
         for statistic in (SquaredMMD(), SquaredMMD(torch.tensor([0.5, 0.2, 0.3], dtype=torch.float64))):
@@ -263,7 +284,7 @@ class TestExpectation(unittest.TestCase):
         transform = lambda s: torch.cat([s[..., [1]], s[..., [0, 1]] * s[..., [1, 2]]], -1)
         linear = torch.zeros((2, 3), requires_grad=True)
         quadratic = torch.zeros((2, 3), requires_grad=True)
-        y = expectation(GRAPH, linear, quadratic, spins, Mean(transform))
+        y = expectation(GRAPH, spins, Mean(transform), linear=linear, quadratic=quadratic)
         torch.testing.assert_close(y, torch.tensor([[1 / 3, 1 / 3, 1], [-1, 1 / 3, -1]]))
         (y ** 2).sum().backward()
         grads = []
@@ -284,41 +305,62 @@ class TestExpectation(unittest.TestCase):
         with self.subTest("A parameter of the transform receives the mean pathwise derivative"):
             scale = Scale()
             upstream = torch.randn(4, 3, dtype=torch.float64)
-            y = expectation(GRAPH, linear.detach().expand(4, 3), quadratic.detach().expand(4, 3),
-                            spins, Mean(scale))
+            y = expectation(GRAPH, spins, Mean(scale), linear=linear.detach().expand(4, 3),
+                            quadratic=quadratic.detach().expand(4, 3))
             grad, = torch.autograd.grad((y * upstream).sum(), scale.scale)
             torch.testing.assert_close(grad, (spins.mean(1) * upstream).sum())
         with self.subTest("The reference sample of the MMD receives its pathwise gradient"):
             reference = REFERENCE.clone().requires_grad_()
             statistic = SquaredMMD()
-            y = expectation(GRAPH, linear, quadratic, spins, statistic, reference)
+            y = expectation(GRAPH, spins, statistic, reference, linear=linear, quadratic=quadratic)
             through_layer, = torch.autograd.grad(y[..., 0].sum(), reference)
             direct, = torch.autograd.grad(statistic(spins, reference)[..., 0].sum(), reference)
             torch.testing.assert_close(through_layer, direct)
             self.assertIsNone(spins.grad)
 
     def test_boltzmann_machine_prior(self):
-        # The functional takes a Boltzmann machine: its parameters receive the MMD gradient
+        # The functional takes a Boltzmann machine alone: the biases left out are its own, and
+        # its parameters receive the MMD gradient
         prior = GRBM("abc", [("a", "b"), ("b", "c")], linear={"a": 0.2}, quadratic={("a", "b"): -0.5})
         samples = BlockSampler(prior, num_chains=8, seed=0).sample()
         reference = randspins(5, 3, seed=8)
-        loss = expectation(prior, prior.linear, prior.quadratic, samples, SquaredMMD(), reference)
+        loss = expectation(prior, samples, SquaredMMD(), reference)
         self.assertEqual((4,), tuple(loss.shape))
         loss[0].backward()
         self.assertTrue(prior.linear.grad.isfinite().all() and prior.quadratic.grad.isfinite().all())
+        gradients = prior.linear.grad.clone(), prior.quadratic.grad.clone()
+
+        with self.subTest("Its own biases given explicitly give the same value and gradient"):
+            prior.zero_grad()
+            explicit = expectation(prior, samples, SquaredMMD(), reference,
+                                   linear=prior.linear, quadratic=prior.quadratic)
+            torch.testing.assert_close(explicit, loss)
+            explicit[0].backward()
+            torch.testing.assert_close(prior.linear.grad, gradients[0])
+            torch.testing.assert_close(prior.quadratic.grad, gradients[1])
+
+        with self.subTest("Biases are keyword arguments: given by position, the call says so"):
+            with self.assertRaisesRegex(TypeError, r"\(graph, spins, statistic, \*inputs\)"):
+                expectation(prior, prior.linear, prior.quadratic, samples, SquaredMMD(), reference)
+
+        with self.subTest("A graph without biases of its own needs them"):
+            with self.assertRaisesRegex(TypeError, "no linear biases of its own"):
+                expectation(GRAPH, samples, SquaredMMD(), reference)
+            with self.assertRaisesRegex(TypeError, "no quadratic biases of its own"):
+                expectation(GRAPH, samples, SquaredMMD(), reference, linear=prior.linear)
 
     def test_batch_dimensions(self):
         linear = torch.randn(2, 3, 3, requires_grad=True)
         quadratic = torch.randn(2, 3, 3, requires_grad=True)
         spins = randspins(2, 3, 6, 3, seed=9)
-        y = expectation(GRAPH, linear, quadratic, spins, Mean())
+        y = expectation(GRAPH, spins, Mean(), linear=linear, quadratic=quadratic)
         self.assertEqual((2, 3, 3), tuple(y.shape))
         y.sum().backward()
         with self.subTest("Every model of the batch is treated on its own"):
             for b, c in itertools.product(range(2), range(3)):
                 h = linear[b, c].detach().requires_grad_()
                 J = quadratic[b, c].detach().requires_grad_()
-                single = expectation(GRAPH, h, J, spins[b, c], Mean())
+                single = expectation(GRAPH, spins[b, c], Mean(), linear=h, quadratic=J)
                 self.assertEqual((3,), tuple(single.shape))
                 torch.testing.assert_close(single, y[b, c])
                 single.sum().backward()
@@ -326,25 +368,25 @@ class TestExpectation(unittest.TestCase):
                 torch.testing.assert_close(J.grad, quadratic.grad[b, c])
         with self.subTest("Unbatched biases apply to a batch of sample sets"):
             h, J = torch.randn(3), torch.randn(3)
-            self.assertEqual((2, 3, 3), tuple(expectation(GRAPH, h, J, spins, Mean()).shape))
+            self.assertEqual((2, 3, 3), tuple(expectation(GRAPH, spins, Mean(), linear=h, quadratic=J).shape))
 
     def test_validation(self):
         h, J, spins = torch.zeros(3), torch.zeros(3), randspins(2, 4, 3)
         with self.assertRaisesRegex(ValueError, r"spins must have shape \(\.\.\., M, 3\)"):
-            expectation(GRAPH, h, J, randspins(2, 4, 2), Mean())
+            expectation(GRAPH, randspins(2, 4, 2), Mean(), linear=h, quadratic=J)
         with self.assertRaisesRegex(ValueError, "At least two samples"):
-            expectation(GRAPH, h, J, randspins(2, 1, 3), Mean())
+            expectation(GRAPH, randspins(2, 1, 3), Mean(), linear=h, quadratic=J)
         with self.assertRaisesRegex(ValueError, "batched like the biases"):
-            expectation(GRAPH, torch.zeros(3, 3), torch.zeros(3, 3), spins, Mean())
+            expectation(GRAPH, spins, Mean(), linear=torch.zeros(3, 3), quadratic=torch.zeros(3, 3))
         with self.assertRaisesRegex(ValueError, "one per edge"):
-            expectation(GRAPH, h, torch.zeros(2), spins, Mean())
+            expectation(GRAPH, spins, Mean(), linear=h, quadratic=torch.zeros(2))
         with self.assertRaisesRegex(ValueError, "one row of values per model"):
-            expectation(GRAPH, h, J, spins, lambda s: s.mean((-2, -1)))
+            expectation(GRAPH, spins, lambda s: s.mean((-2, -1)), linear=h, quadratic=J)
         with self.assertRaisesRegex(ValueError, "leave-one-out statistics must have shape"):
             class BadLeaveOneOut(Mean):
                 def leave_one_out(self, spins, *inputs):
                     return super().leave_one_out(spins, *inputs)[..., :-1, :]
-            expectation(GRAPH, h, J, spins, BadLeaveOneOut())
+            expectation(GRAPH, spins, BadLeaveOneOut(), linear=h, quadratic=J)
 
 
 class TestIsing(unittest.TestCase):
@@ -401,7 +443,7 @@ class TestIsing(unittest.TestCase):
         linear, quadratic = torch.randn(2, 3, requires_grad=True), torch.randn(2, 3, requires_grad=True)
         spins = randspins(2, 5, 3, seed=10)
         y = ising(linear, quadratic, spins)
-        expected = expectation(ising, linear, quadratic, spins, ising.statistic)
+        expected = expectation(ising, spins, ising.statistic, linear=linear, quadratic=quadratic)
         torch.testing.assert_close(y, expected)
         upstream = torch.randn(2, 6)
         grads = torch.autograd.grad((y * upstream).sum(), (linear, quadratic))

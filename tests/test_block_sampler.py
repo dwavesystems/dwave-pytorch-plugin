@@ -163,6 +163,18 @@ class TestBlockSampler(unittest.TestCase):
         self.assertEqual(torch.float32, bss.state.dtype)
         self.assertEqual(7, bss.num_chains)
 
+    def test_initial_states_are_copied(self):
+        # The chains are updated in place: they are a copy of the initial states, whatever the
+        # dtype of those, so that sampling leaves the caller's tensor (a batch of data, or the
+        # start of a second sampler) as it was
+        grbm = GRBM(list("abcd"), [("a", "b"), ("b", "c"), ("c", "d")])
+        for dtype in (torch.float32, torch.float64, torch.int64):
+            initial_states = torch.ones(50, 4, dtype=dtype)
+            sampler = BlockSampler(grbm, num_chains=50, initial_states=initial_states, seed=0)
+            sampler.sample()
+            self.assertTrue(torch.equal(initial_states, torch.ones(50, 4, dtype=dtype)), dtype)
+            self.assertFalse(torch.equal(sampler.state, torch.ones(50, 4)), dtype)
+
     def test_properties(self):
         grbm = GRBM(list("ab"), [["a", "b"]])
         bss = BlockSampler(grbm, self.crayon_veqa, 3, [0.5, 1], "metropolis", seed=7)
@@ -273,6 +285,22 @@ class TestBlockSampler(unittest.TestCase):
 
             self.assertListEqual(bss1.state.tolist(), bss2.state.tolist())
             self.assertListEqual(samples.tolist(), bss1.state.tolist())
+
+    def test_num_samples_belongs_to_conditional_sampling(self):
+        # The persistent chains give one sample per chain; a number of samples asked of them is
+        # refused instead of ignored
+        grbm = GRBM("abc", [("a", "b"), ("b", "c")])
+        sampler = BlockSampler(grbm, num_chains=4, seed=0)
+        state = sampler.state.clone()
+        for num_samples in (1, 5):
+            with self.assertRaisesRegex(ValueError, r"one sample per chain \(4 here\)"):
+                sampler.sample(num_samples=num_samples)
+        torch.testing.assert_close(sampler.state, state)
+        x = torch.tensor([[1.0, torch.nan, -1.0], [torch.nan, 1.0, torch.nan]])
+        self.assertEqual((2, 1, 3), tuple(sampler.sample(x).shape))
+        self.assertEqual((2, 5, 3), tuple(sampler.sample(x, num_samples=5).shape))
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            sampler.sample(x, num_samples=0)
 
     def test_sample_conditional_three_blocks(self):
         # Triangle graph

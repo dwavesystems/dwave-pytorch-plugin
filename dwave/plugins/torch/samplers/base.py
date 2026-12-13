@@ -109,6 +109,15 @@ class TorchSampler(torch.nn.Module, abc.ABC):
         visible entries are the observations themselves, so gradients propagate to ``x``, and its
         hidden entries are samples, which are constants.
 
+        With completed observations, the data term of the objective is a Monte Carlo estimate
+        like the model term: the hidden units are filled in with samples, where a model whose
+        hidden units are not adjacent sums them out in closed form. The estimate is as good as
+        the conditional samples. A :class:`~dwave.plugins.torch.samplers.BlockSampler` starts
+        the hidden units of every row at random and sweeps them through its ``schedule`` with
+        the visible spins held fixed. That is a short Markov chain, which draws hidden units
+        that are adjacent only approximately from their distribution given the observation, so
+        give the schedule several sweeps.
+
         Args:
             x (torch.Tensor): Observed spins of shape ``(..., n_visible)`` with one column per
                 visible node, in the order of

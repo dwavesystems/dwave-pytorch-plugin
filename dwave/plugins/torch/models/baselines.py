@@ -515,8 +515,10 @@ class DichotomizedGaussian(nn.Module):
         corr (torch.Tensor): The ``(dim, dim)`` float64 latent correlation matrix, a buffer; the
             identity before :meth:`fit`.
         fit_info (dict[str, float | int]): Diagnostics of the last :meth:`fit`, empty before the
-            first one: ``boundary_pairs`` (pairs whose target lay outside the range reachable at
-            ``|rho| <= 0.9999`` and was clamped onto it), ``nonconverged_pairs``,
+            first one: ``constant_columns`` (columns of the data that hold a single sign, whose
+            correlations are left at zero), ``boundary_pairs`` (pairs whose target lay outside
+            the range reachable at ``|rho| <= 0.9999`` and was clamped onto it),
+            ``nonconverged_pairs``,
             ``max_probability_residual`` (the largest ``|Phi_2 - p_ij|`` over the pairs),
             ``projection_iterations``, ``projection_residual`` (Higham's stopping criterion at
             exit), and ``projection_max_change`` (the largest entry-wise change the projection
@@ -537,11 +539,12 @@ class DichotomizedGaussian(nn.Module):
         self.register_buffer("mu", torch.zeros(dim, dtype=torch.float64, device=device))
         self.register_buffer("corr", torch.eye(dim, dtype=torch.float64, device=device))
         self.fit_info: dict[str, float | int] = {}
+        # The Cholesky factor of ``corr`` that the last draw used, with the matrix it factorizes
+        self._factorized: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def extra_repr(self) -> str:
         return f"dim={self.dim}"
 
-    @torch.no_grad()
     def fit(self, x: torch.Tensor) -> None:
         """Match ``mu`` and ``corr`` to the spin means and pairwise tables of ``x``.
 
@@ -565,14 +568,18 @@ class DichotomizedGaussian(nn.Module):
                 also counted in :attr:`fit_info`.
         """
         _check_fit_input(x, self.dim)
-        mean, raw_correlation, diagnostics = self._estimate(x)
-        # The pairwise solutions need not form a positive definite matrix, which a multivariate
-        # normal requires: not every pairwise structure a binary distribution can carry is the
-        # image of a correlation matrix under the family's link.
-        tol, max_iterations = 1e-8, 2000
-        correlation, iterations, residual = _nearest_correlation(
-            raw_correlation, 1e-4, tol, max_iterations
-        )
+        # A block, not the decorator: a decorator would put a frame of torch between the caller
+        # and this method, and the warnings below would be attributed to torch
+        with torch.no_grad():
+            mean, raw_correlation, diagnostics = self._estimate(x)
+            # The pairwise solutions need not form a positive definite matrix, which a
+            # multivariate normal requires: not every pairwise structure a binary distribution
+            # can carry is the image of a correlation matrix under the family's link.
+            tol, max_iterations = 1e-8, 2000
+            correlation, iterations, residual = _nearest_correlation(
+                raw_correlation, 1e-4, tol, max_iterations
+            )
+            change = float((correlation - raw_correlation).abs().max())
         if iterations >= max_iterations and residual > tol:
             warnings.warn(
                 f"the correlation projection stopped after {iterations} iterations at relative "
@@ -583,13 +590,17 @@ class DichotomizedGaussian(nn.Module):
             )
         diagnostics["projection_iterations"] = iterations
         diagnostics["projection_residual"] = residual
-        diagnostics["projection_max_change"] = float((correlation - raw_correlation).abs().max())
+        diagnostics["projection_max_change"] = change
         self.mu.copy_(mean)
         self.corr.copy_(correlation)
         self.fit_info = diagnostics
 
     def sample(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
         """Draw ``n`` rows of ``sign(mu + L eps)`` with ``L L^T = corr`` and ``eps ~ N(0, I)``.
+
+        The Cholesky factor ``L`` is computed at the first draw and kept for as long as ``corr``
+        does not change, so drawing repeatedly, as a prior does at every step of a training
+        loop, factorizes once.
 
         Args:
             n (int): Number of rows.
@@ -604,12 +615,27 @@ class DichotomizedGaussian(nn.Module):
             torch.Tensor: ``float32`` spins of shape ``(n, dim)`` on the model's device; a latent
             value of exactly zero maps to ``+1``.
         """
-        chol = torch.linalg.cholesky(self.corr)  # the floor keeps a fitted matrix positive definite
+        chol = self._cholesky()
         eps = torch.randn(
             (n, self.dim), dtype=self.corr.dtype, device=self.corr.device, generator=generator
         )
         latent = eps @ chol.mT + self.mu
         return torch.where(latent >= 0, 1.0, -1.0).to(torch.float32)
+
+    def _cholesky(self) -> torch.Tensor:
+        """The Cholesky factor of ``corr``, kept until ``corr`` changes: after a fit, a loaded
+        state, a move to another device or dtype, or a write into the buffer."""
+        cached = self._factorized
+        if (
+            cached is None
+            or cached[0].device != self.corr.device
+            or cached[0].dtype != self.corr.dtype
+            or not torch.equal(cached[0], self.corr)
+        ):
+            # The eigenvalue floor of the projection keeps a fitted matrix positive definite
+            cached = (self.corr.clone(), torch.linalg.cholesky(self.corr))
+            self._factorized = cached
+        return cached[1]
 
     def _sign_statistics(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Column sums and the Gram matrix of ``x``, accumulated over row batches.
@@ -658,9 +684,9 @@ class DichotomizedGaussian(nn.Module):
         Returns:
             tuple[torch.Tensor, torch.Tensor, dict[str, float | int]]: The ``(dim,)`` latent
             means; the ``(dim, dim)`` symmetric unit-diagonal matrix of pairwise solutions, not
-            necessarily positive semidefinite; and the inversion counters ``boundary_pairs``,
-            ``nonconverged_pairs``, and ``max_probability_residual`` that :meth:`fit` extends
-            and stores.
+            necessarily positive semidefinite; and the counters ``constant_columns``,
+            ``boundary_pairs``, ``nonconverged_pairs``, and ``max_probability_residual`` that
+            :meth:`fit` extends and stores.
 
         Warns:
             RuntimeWarning: On degenerate columns, and when any pair was clamped at the
@@ -693,13 +719,14 @@ class DichotomizedGaussian(nn.Module):
 
         bivariate = _BivariateNormal(dtype=solve_dtype, device=device)
         diagnostics: dict[str, float | int] = {
+            "constant_columns": degenerate_count,
             "boundary_pairs": 0,
             "nonconverged_pairs": 0,
             "max_probability_residual": 0.0,
         }
         pairs = torch.triu_indices(dim, dim, offset=1, device=device)
         # Chunks of 32768 pairs: about 0.15 GiB of intermediates at the quadrature order, whatever
-        # N and dim; the solve takes a few percent of a fit at any chunk size.
+        # N and dim.
         for chunk in pairs.split(32768, dim=1):
             usable = informative[chunk[0]] & informative[chunk[1]]
             if not bool(usable.any()):

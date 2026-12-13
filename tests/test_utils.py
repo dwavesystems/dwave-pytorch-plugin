@@ -18,6 +18,7 @@ from dimod import SPIN, BinaryQuadraticModel, SampleSet
 from torch import Tensor
 
 from dwave.plugins.torch.graph import GraphIndex
+from dwave.plugins.torch.models import GraphRestrictedBoltzmannMachine
 from dwave.plugins.torch.utils import sampleset_to_tensor, to_bqm
 
 
@@ -97,6 +98,14 @@ class TestToBqm(unittest.TestCase):
             bqm = to_bqm(GraphIndex([0, 1], []), torch.zeros(2), torch.zeros(0))
             self.assertDictEqual({0: 0.0, 1: 0.0}, dict(bqm.linear))
             self.assertEqual(0, bqm.num_interactions)
+
+        with self.subTest("A model is converted with its own biases"):
+            model = GraphRestrictedBoltzmannMachine(graph.nodes, graph.edges, linear=linear,
+                                                    quadratic=quadratic)
+            self.assertEqual(to_bqm(model), to_bqm(graph, linear, quadratic))
+            self.assertEqual(to_bqm(model, scalar=2.0), to_bqm(graph, linear, quadratic, 2.0))
+            with self.assertRaisesRegex(TypeError, "no linear biases of its own"):
+                to_bqm(graph)
 
         with self.subTest("Shape validation"):
             with self.assertRaisesRegex(ValueError, "Expected 4 linear biases"):

@@ -37,7 +37,24 @@ class DimodSampler(TorchSampler):
     clipped like the full model. :meth:`sample_biases` submits a batch of Ising models given by
     their biases, scaled and clipped in the same way, one model after the other. Every submission
     is one call of the wrapped sampler, so conditional sampling makes one call per row and
-    :meth:`sample_biases` one call per model.
+    :meth:`sample_biases` one call per model. Keyword arguments of a sampling call are passed on
+    to the wrapped sampler for that call and take precedence over ``sample_kwargs``, e.g.
+    ``sampler.sample(num_reads=1000)``.
+
+    Every model is submitted on its own graph: the variables of the binary quadratic model are
+    the nodes and its interactions the edges, and nothing is mapped onto another graph. For a
+    quantum annealer, the model is therefore defined on the annealer's own graph, with qubits as
+    its nodes and couplers as its edges.
+
+    The reads follow the model only as far as the wrapped sampler draws from the Boltzmann
+    distribution of the biases it is given, at unit inverse temperature. A device at another
+    inverse temperature is accounted for by ``prefactor``. A bias that is clipped is submitted
+    at another value than the model's, so the reads are then those of another model. The reads
+    of a quantum annealer are not guaranteed to be Boltzmann samples at any inverse temperature:
+    :meth:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine.estimate_beta` then
+    estimates an *effective* inverse temperature, an estimate of 1 says that the reads have the
+    temperature of the model and not that they follow its distribution, and a gradient computed
+    from such reads is approximate beyond its Monte Carlo noise.
 
     Args:
         model (GraphIndex): The model to sample from, or the graph module (for example an Ising
@@ -48,15 +65,25 @@ class DimodSampler(TorchSampler):
             samplers such as Metropolis- or Gibbs-based samplers will often default to sampling
             at an unit temperature, thus a unit prefactor should be used. In the case of a quantum
             annealer, a reasonable choice of a prefactor is 1/beta where beta is the effective
-            inverse temperature and can be estimated using
-            :meth:`GraphRestrictedBoltzmannMachine.estimate_beta`. Defaults to 1.
+            inverse temperature of the annealer.
+            :meth:`GraphRestrictedBoltzmannMachine.estimate_beta` of reads drawn with a
+            prefactor estimates beta times that prefactor, so dividing the prefactor by the
+            estimate brings the reads to the temperature of the model:
+            ``sampler.prefactor /= model.estimate_beta(sampler.sample())``. An estimate that is
+            infinite or not positive gives no prefactor. An infinite one says that no spin of any
+            read is excited against its effective field: the reads are too cold for the estimate,
+            and a smaller prefactor followed by a new estimate is called for. A sampler that
+            rescales the biases it is given undoes the prefactor: for a D-Wave quantum annealer,
+            pass ``auto_scale=False`` among ``sample_kwargs``. Defaults to 1.
         linear_range (tuple[float, float], optional): Linear biases are clipped to
             ``linear_range`` prior to sampling. This clipping occurs after the ``prefactor``
             scaling has been applied. When None, no clipping is applied. Defaults to None.
         quadratic_range (tuple[float, float], optional): Quadratic biases are clipped to
             ``quadratic_range`` prior to sampling. This clipping occurs after the ``prefactor``
             scaling has been applied. When None, no clipping is applied. Defaults to None.
-        sample_kwargs (dict[str, Any], optional): Keyword arguments for the dimod sampler.
+        sample_kwargs (dict[str, Any], optional): Keyword arguments for the dimod sampler,
+            passed with every submission. A seed among them is therefore the same for every
+            submission, which repeats the random numbers of a seeded sampler from call to call.
 
     Attributes:
         sampler (dimod.Sampler): The wrapped dimod sampler.
@@ -121,10 +148,13 @@ class DimodSampler(TorchSampler):
         model = self._require_model()
         return self._bqm(model, model.linear, model.quadratic)
 
-    def _submit(self, bqm: dimod.BinaryQuadraticModel, nodes: tuple) -> torch.Tensor:
-        """Submit a binary quadratic model to the dimod sampler and return the reads as a CPU
+    def _submit(
+        self, bqm: dimod.BinaryQuadraticModel, nodes: tuple, sample_kwargs: dict[str, Any]
+    ) -> torch.Tensor:
+        """Submit a binary quadratic model to the dimod sampler, with the keyword arguments of
+        the call taking precedence over :attr:`sample_kwargs`, and return the reads as a CPU
         tensor with one column per node of ``nodes``, in that order."""
-        self._sample_set = self.sampler.sample(bqm, **self.sample_kwargs)
+        self._sample_set = self.sampler.sample(bqm, **{**self.sample_kwargs, **sample_kwargs})
         return sampleset_to_tensor(nodes, self._sample_set)
 
     def _check_num_reads(self, results: list[torch.Tensor]) -> None:
@@ -136,13 +166,15 @@ class DimodSampler(TorchSampler):
                 f"{self.model.n_nodes}), got sample sizes {sorted(num_reads)}."
             )
 
-    def sample(self, x: torch.Tensor | None = None) -> torch.Tensor:
+    def sample(self, x: torch.Tensor | None = None, **sample_kwargs: Any) -> torch.Tensor:
         """Sample the model's parameters with the dimod sampler and return the corresponding tensor.
 
         Args:
             x (torch.Tensor, optional): Partially observed spins of shape ``(..., n_nodes)``;
                 entries equal to ``torch.nan`` are sampled, ``±1`` entries are kept fixed. If
                 ``None``, samples are drawn from the joint distribution.
+            **sample_kwargs: Keyword arguments for the dimod sampler that apply to this call and
+                take precedence over :attr:`sample_kwargs`, for example ``num_reads``.
 
         Raises:
             TypeError: If the sampler is not bound to a
@@ -153,13 +185,14 @@ class DimodSampler(TorchSampler):
 
         Returns:
             torch.Tensor: Spins with entries in ``{-1, +1}`` of shape ``(num_reads, n_nodes)`` if
-            ``x`` is ``None`` and ``(..., num_reads, n_nodes)`` otherwise.
+            ``x`` is ``None`` and ``(..., num_reads, n_nodes)`` otherwise, in the dtype and on
+            the device of the model's parameters.
         """
         model = self._require_model()
         device = model.linear.device
 
         if x is None:
-            return self._submit(self.to_bqm(), model.nodes).to(device)
+            return self._submit(self.to_bqm(), model.nodes, sample_kwargs).to(model.linear)
 
         x, clamp_mask, batch_shape = self._validate_conditional_input(x)
         n_nodes = model.n_nodes
@@ -190,12 +223,12 @@ class DimodSampler(TorchSampler):
             free_idx, free_edges, subgraph = subgraphs[key]
 
             if not subgraph.n_nodes:
-                num_reads = int(self.sample_kwargs.get("num_reads", 1))
+                num_reads = int({**self.sample_kwargs, **sample_kwargs}.get("num_reads", 1))
                 results.append(x_cpu[row].expand(num_reads, n_nodes).clone())
                 continue
 
             bqm = self._bqm(subgraph, fields[row, free_idx], quadratic[free_edges])
-            free_samples = self._submit(bqm, subgraph.nodes)
+            free_samples = self._submit(bqm, subgraph.nodes, sample_kwargs)
             full = x_cpu[row].expand(free_samples.shape[0], n_nodes).clone()
             full[:, free_idx] = free_samples.to(full.dtype)
             results.append(full)
@@ -203,7 +236,9 @@ class DimodSampler(TorchSampler):
         self._check_num_reads(results)
         return torch.stack(results).reshape(*batch_shape, -1, n_nodes).to(device)
 
-    def sample_biases(self, linear: torch.Tensor, quadratic: torch.Tensor) -> torch.Tensor:
+    def sample_biases(
+        self, linear: torch.Tensor, quadratic: torch.Tensor, **sample_kwargs: Any
+    ) -> torch.Tensor:
         """Sample a batch of Ising models given by their biases with the dimod sampler.
 
         Every model is scaled by :attr:`prefactor`, clipped to :attr:`linear_range` and
@@ -214,6 +249,8 @@ class DimodSampler(TorchSampler):
                 batch element; ``(n_nodes,)`` for a single model.
             quadratic (torch.Tensor): Quadratic biases of the edges of shape
                 ``(*batch, n_edges)``, in the order of the graph's edges.
+            **sample_kwargs: Keyword arguments for the dimod sampler that apply to this call and
+                take precedence over :attr:`sample_kwargs`, for example ``num_reads``.
 
         Raises:
             ValueError: If the biases have inconsistent shapes or the sampler returns a different
@@ -221,15 +258,15 @@ class DimodSampler(TorchSampler):
 
         Returns:
             torch.Tensor: Spins with entries in ``{-1, +1}`` of shape
-            ``(*batch, num_reads, n_nodes)``, on the device of ``linear``.
+            ``(*batch, num_reads, n_nodes)``, in the dtype and on the device of ``linear``.
         """
         model = self.model
         batch_shape = self.model.validate_biases(linear, quadratic)
         linear_cpu = linear.detach().reshape(-1, model.n_nodes).cpu()
         quadratic_cpu = quadratic.detach().reshape(-1, model.n_edges).cpu()
         results = [
-            self._submit(self._bqm(model, h, J), model.nodes)
+            self._submit(self._bqm(model, h, J), model.nodes, sample_kwargs)
             for h, J in zip(linear_cpu, quadratic_cpu)
         ]
         self._check_num_reads(results)
-        return torch.stack(results).reshape(*batch_shape, -1, model.n_nodes).to(linear.device)
+        return torch.stack(results).reshape(*batch_shape, -1, model.n_nodes).to(linear)

@@ -16,9 +16,10 @@ diagnostics.
 
 - :func:`plot_fourier_weights` draws the Fourier weight against the interaction order ``k`` for
   one or several models scored by :meth:`~dwave.plugins.torch.evaluation.Evaluator.score`
-  against one split: each model's misfit (its ``scores[k]``, the mean squared order-``k``
-  Walsh-coefficient error) with +-2-standard-error bars, and the split's own weight against the
-  analytic uniform distribution (:meth:`~dwave.plugins.torch.evaluation.Evaluator.uniform_score`)
+  against one reference: each model's misfit (its ``scores[k]``, the mean squared order-``k``
+  Walsh-coefficient error) with +-2-standard-error bars, and the reference's own weight against
+  the analytic uniform distribution
+  (:meth:`~dwave.plugins.torch.evaluation.Evaluator.uniform_score`)
   as the reference it is read against, on a symmetric-log axis whose linear band around zero is
   the floor of the view: a negative unbiased estimate is drawn where it falls inside the band
   and clamped onto the floor below it.
@@ -29,8 +30,9 @@ diagnostics.
   around zero clamps numerically-zero weights.
 
 Design notes: identity is carried by axis labels and text. Series wear fixed Okabe-Ito colors
-doubled by line style: the data-vs-uniform reference is green, the models take orange, blue,
-vermillion, pink in listing order (at most four per figure); on the spectra plot the Gaussian
+doubled by line style: the data-vs-uniform reference is dark grey, since it is what the models
+are read against and not one of them, and the models take blue, vermillion, green, pink in
+listing order (at most four per figure); on the spectra plot the Gaussian
 kernel wears a fixed pink dash-dot line and the order ladder a copper dotted line on the unit
 level. Both y axes are symmetric-log (``symlog``): logarithmic above a linear threshold, linear
 inside the shaded band around zero, which is the floor of the view, so numerically-zero and
@@ -38,7 +40,8 @@ negative values are clamped there instead of falling off a log axis or stretchin
 (any device) and NumPy arrays are accepted alike. Figures are built on
 :class:`matplotlib.figure.Figure` directly (no pyplot import, no global state, headless-safe):
 write with ``fig.savefig(path, dpi=150)``, or ``IPython.display.display(fig)`` in a notebook.
-``examples/evaluation.py`` renders the figures of ``docs/evaluation.md``.
+``examples/evaluation.py`` renders the figures of the module's ``README.md`` and of
+``docs/evaluation.md``.
 """
 
 from __future__ import annotations
@@ -57,13 +60,15 @@ __all__ = ["plot_fourier_weights", "plot_kernel_spectra"]
 _INK = "#1a1a1a"  # text: primary ink (text never wears a series color)
 _MUTED = "#6a6a6a"  # text/axes: secondary ink
 _GRID = "#dcdcdc"
-# Fixed series anchors: Okabe-Ito, colorblind-safe
-_REF = "#009E73"  # the data against the analytic uniform distribution (green reference)
-# Model series in listing order: (color, linestyle), identity doubled by line style.
+# The data against the analytic uniform distribution: a reference, not a series, so a neutral
+_REF = "#4d4d4d"
+# Model series in listing order: (color, linestyle), identity doubled by line style. The colors
+# are Okabe-Ito anchors in the order of the figures that the example scripts draw, so that a
+# model keeps its color from one figure of the documentation to the next.
 _MODEL_STYLES = (
-    ("#E69F00", "-"),  # orange
-    ("#0072B2", "--"),  # blue
-    ("#D55E00", "-."),  # vermillion
+    ("#0072B2", "-"),  # blue
+    ("#D55E00", "--"),  # vermillion
+    ("#009E73", "-."),  # green
     ("#CC79A7", ":"),  # pink
 )
 # Kernel identity on the spectra plot: the Gaussian kernel a fixed pink dash-dot line, the order
@@ -142,12 +147,12 @@ def _draw_series(
 def plot_fourier_weights(
     evaluator: Any,
     results: Mapping[str, tuple[Any, Any]],
-    split: str = "test",
     title: str | None = None,
     max_order: int | None = None,
     linthresh: float | None = None,
 ) -> Figure:
-    """Fourier weight by interaction order for models scored against one split of an evaluator.
+    """Fourier weight by interaction order for models scored against the reference of an
+    evaluator.
 
     One axis: orders ``k = 1..dim`` on the x axis (``max_order`` truncates; profile 0, the
     headline kernel, is not an order and is not drawn) and the order-``k`` Fourier weight on a
@@ -155,10 +160,10 @@ def plot_fourier_weights(
     result tensors (the total weight of O'Donnell's Definition 1.19 is this times
     ``C(dim, k)``):
 
-    - **data vs uniform** (green, solid): ``evaluator.uniform_score(split)``, the split's own
-      Fourier weight at each order, the reference. It is what a model that captured *nothing*
-      at order ``k`` would score, and it sets the scale a misfit there is read against.
-    - one series per model (orange solid, blue dashed, vermillion dash-dot, pink dotted, in
+    - **data vs uniform** (dark grey, solid): ``evaluator.uniform_score()``, the reference's own
+      Fourier weight at each order. It is what a model that captured *nothing* at order ``k``
+      would score, and it sets the scale a misfit there is read against.
+    - one series per model (blue solid, vermillion dashed, green dash-dot, pink dotted, in
       listing order; at most four): ``scores[k]``, the model's misfit at each order; at the
       reference it has captured none of that order's structure, at noise level all of it that
       this sample size can resolve. An empty ``results`` draws the reference alone.
@@ -173,14 +178,12 @@ def plot_fourier_weights(
 
     Args:
         evaluator (Evaluator): The :class:`~dwave.plugins.torch.evaluation.Evaluator` whose
-            ``score(xquery, split)`` produced ``results``; the figure reads its ``dim``,
-            ``uniform_score(split)``, ``split(split)``, and ``num_blocks(split)``. One evaluator
-            and one split is what makes the series comparable.
+            ``score(xquery)`` produced ``results``; the figure reads its ``dim``,
+            ``uniform_score()``, ``reference`` and ``num_blocks``. One evaluator, hence one
+            reference, is what makes the series comparable.
         results (Mapping[str, tuple]): A mapping from a model label to that model's
             ``(scores, se)`` pair from ``Evaluator.score``, each a tensor of ``dim + 1`` entries
             in profile order.
-        split (str): The split the results were scored against, whose reference the figure
-            draws. Defaults to ``"test"``.
         title (str, optional): Replaces the default headline. Defaults to ``None``.
         max_order (int, optional): The last order drawn. Defaults to ``None``, every order up to
             ``dim``.
@@ -198,7 +201,7 @@ def plot_fourier_weights(
         matplotlib.figure.Figure: A figure with one axis.
     """
     dim = int(evaluator.dim)
-    reference, reference_se = (_np(values) for values in evaluator.uniform_score(split))
+    reference, reference_se = (_np(values) for values in evaluator.uniform_score())
     if len(results) > len(_MODEL_STYLES):
         raise ValueError(f"at most {len(_MODEL_STYLES)} models per figure, got {len(results)}")
     models: list[tuple[str, np.ndarray, np.ndarray]] = []
@@ -233,7 +236,7 @@ def plot_fourier_weights(
         threshold_note = "set by linthresh"
     top = float((estimates + half_widths).max())
     clamped = int(np.count_nonzero(estimates < -linthresh))
-    rows, blocks = int(evaluator.split(split).shape[0]), int(evaluator.num_blocks(split))
+    rows, blocks = int(evaluator.reference.shape[0]), int(evaluator.num_blocks)
 
     fig = Figure(figsize=(7.6, 4.6), constrained_layout=True)
     ax = fig.subplots()
@@ -247,9 +250,11 @@ def plot_fourier_weights(
     ax.set_xlim(0.5, max_shown + 0.5)
     ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=min(12, max_shown)))
     ax.set_xlabel("interaction order $k$", fontsize=9, color=_INK)
+    # three lines: the axes are short beside the footnote, and a longer line is cut at their top
     ax.set_ylabel(
         "Fourier weight at order $k$\n"
-        "(mean squared Walsh coefficient; MMD$^2$ of the order-$k$ kernel)",
+        "(mean squared Walsh coefficient;\n"
+        "MMD$^2$ of the order-$k$ kernel)",
         fontsize=9,
         color=_INK,
     )
@@ -263,15 +268,16 @@ def plot_fourier_weights(
         color=_INK,
     )
     fig.supxlabel(
-        f"dim={dim}; the {split} split, {rows} rows per sample, B={blocks} blocks.  "
+        f"dim={dim}; a reference of {rows} rows in B={blocks} blocks.  "
         "Bars: ±2 standard errors over blocks.\n"
         f"Symmetric-log y axis: linear within ±{linthresh:.1e} ({threshold_note}; shaded band), "
         "logarithmic above.\n"
         f"{clamped} estimate(s) below the band are clamped onto its floor, with the lower bar "
         "cut there.\n"
-        "Green: the data against the analytic uniform distribution, the weight a model that "
-        "captures nothing would score.\nOther series: a model against the data; at noise level "
-        "it has captured all the order's structure this sample size resolves.",
+        "data vs uniform: the data against the analytic uniform distribution, the weight a model "
+        "that captures nothing would score.\n"
+        "Other series: a model against the data; at noise level it has captured all the order's "
+        "structure this sample size resolves.",
         fontsize=7.5,
         color=_MUTED,
     )
@@ -333,9 +339,11 @@ def plot_kernel_spectra(
     for ax, dim in zip(axes, dims, strict=True):
         handles = []
         label_at: list[tuple[str, float, float]] = []
-        # the Gaussian kernel: geometric, normalized: rho^j / sum_{i=1..dim} rho^i, closed form
-        # (Kondor & Lafferty, 2002; pinned against direct enumeration in the unit tests), drawn
-        # at every order; far out it underflows to exactly 0, which the symlog axis places
+        # the Gaussian kernel: geometric, normalized: rho^j / sum_{i=1..dim} rho^i, in closed form
+        # because the kernel factorizes over the spins (it is of the family of the hypercube's
+        # diffusion kernels, Kondor & Lafferty, 2002, section 4.4; the eigenvalues are pinned
+        # against direct enumeration in the unit tests), drawn at every order; far out it
+        # underflows to exactly 0, which the symlog axis places
         rho = math.tanh(1.0 / (2.0 * math.sqrt(dim)))
         orders = np.arange(1, min(dim, max_order) + 1)
         total = rho * (1.0 - rho**dim) / (1.0 - rho)  # sum of rho^i, i = 1..dim

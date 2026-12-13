@@ -351,6 +351,28 @@ class TestDimodSampler(unittest.TestCase):
                                    sample_kwargs=dict(initial_states=([[1, 1, 1, 1]], "dbac")))
             self.assertEqual((2, 1, 4), tuple(sampler.sample_biases(linear, quadratic).shape))
 
+    def test_sample_kwargs_of_a_call(self):
+        # Keyword arguments of a sampling call go to the dimod sampler for that call and take
+        # precedence over the ones given at construction, which are left as they were
+        grbm = GRBM(list("abcd"), [("a", "b"), ("b", "c")], hidden_nodes=["c"])
+        tracker = TrackingComposite(SimulatedAnnealingSampler())
+        sampler = DimodSampler(grbm, tracker, sample_kwargs=dict(num_reads=3, num_sweeps=5))
+        self.assertEqual((3, 4), tuple(sampler.sample().shape))
+        self.assertEqual((7, 4), tuple(sampler.sample(num_reads=7).shape))
+        self.assertEqual(7, tracker.input["num_reads"])
+        self.assertEqual(5, tracker.input["num_sweeps"])
+        self.assertDictEqual(dict(num_reads=3, num_sweeps=5), sampler.sample_kwargs)
+        self.assertEqual((3, 4), tuple(sampler.sample().shape))
+        with self.subTest("Conditional sampling, and completing observations"):
+            observed = torch.tensor([[1.0, -1.0, torch.nan, 1.0], [-1.0, -1.0, torch.nan, -1.0]])
+            self.assertEqual((2, 2, 4), tuple(sampler.sample(observed, num_reads=2).shape))
+            self.assertEqual((2, 4, 4), tuple(sampler.complete(observed[:, [0, 1, 3]], num_reads=4).shape))
+            fully = torch.ones(1, 4)  # nothing to sample: the reads are copies of the row
+            self.assertEqual((1, 6, 4), tuple(sampler.sample(fully, num_reads=6).shape))
+        with self.subTest("Explicit biases"):
+            spins = sampler.sample_biases(torch.ones(2, 4), torch.ones(2, 2), num_reads=5)
+            self.assertEqual((2, 5, 4), tuple(spins.shape))
+
     def test_sample_set(self):
         grbm = GRBM(list("abcd"), [("a", "b")])
         initial_states = [[1, 1, 1, 1],
@@ -369,6 +391,27 @@ class TestDimodSampler(unittest.TestCase):
     def test_device(self):
         sampler = DimodSampler(self.bm, IdentitySampler()).to("meta")
         self.assertEqual("meta", sampler.model.linear.device.type)
+
+    def test_reads_have_the_dtype_of_the_biases(self):
+        # A model in double precision gets its reads in double precision, so that they enter
+        # its objective as they are
+        model = GRBM(self.nodes, self.edges, hidden_nodes=["d"]).double()
+        sampler = DimodSampler(model, ExactSolver())
+        reads = sampler.sample()
+        self.assertEqual(torch.float64, reads.dtype)
+        completed = sampler.complete(torch.ones(2, 3, dtype=torch.float64))
+        self.assertEqual(torch.float64, completed.dtype)
+        model.quasi_objective(completed, reads).backward()
+        self.assertEqual(torch.float64, model.linear.grad.dtype)
+
+        graph = GraphIndex(self.nodes, self.edges)
+        sampler = DimodSampler(graph, ExactSolver())
+        for dtype in (torch.float32, torch.float64):
+            biased = sampler.sample_biases(
+                torch.zeros(2, 4, dtype=dtype), torch.zeros(2, 4, dtype=dtype)
+            )
+            self.assertEqual(dtype, biased.dtype)
+            self.assertEqual((2, 16, 4), tuple(biased.shape))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_cuda(self):

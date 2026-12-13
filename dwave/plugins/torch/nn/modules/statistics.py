@@ -46,8 +46,11 @@ class Mean(torch.nn.Module):
     estimates the mean spins, and ``Mean(graph.statistics)`` estimates the sufficient statistics of
     the Ising model on ``graph``. The leave-one-out values are closed form, so the gradient of the
     layer costs nothing beyond the transform; the resulting weights are the centred transforms
-    divided by ``M - 1``, i.e. the gradient is the unbiased sample covariance of the transform
-    with the sufficient statistics.
+    divided by ``M - 1``, i.e. the gradient is minus the unbiased sample covariance of the
+    transform with the sufficient statistics. It is an unbiased estimate of the gradient of
+    :math:`\mathbb E[g(S)]`. A loss applied to the output is evaluated at the mean of ``M``
+    samples and not at that expectation, so its gradient carries a bias of order ``1 / M`` (see
+    :func:`~dwave.plugins.torch.nn.functional.expectation`).
 
     Args:
         transform (Callable, optional): Maps spins of shape ``(..., M, N)``, and any further inputs
@@ -102,12 +105,17 @@ class SquaredMMD(torch.nn.Module):
     evaluated at the real distance :math:`(N - \langle s, z \rangle) / 2` and is therefore smooth
     in a soft reference (an encoder's ``tanh`` output, or straight-through spins), so an encoder
     producing ``z`` and a Boltzmann machine producing the samples are trained by one loss, for
-    example ``expectation(prior, h, J, samples, SquaredMMD(), z)[..., 0].sum().backward()``.
+    example ``expectation(prior, samples, SquaredMMD(), z)[..., 0].sum().backward()``.
 
-    The leave-one-out values are closed form in the row means of the kernel matrices and cost
-    nothing beyond the value; the order kernels of all rows are summed in one sweep of
+    The leave-one-out values are closed form in the row means of the kernel matrices, so all
+    of them together cost one more evaluation of the row means and not one evaluation of the
+    statistic per sample; the order kernels of all rows are summed in one sweep of
     :class:`~dwave.plugins.torch.kernels.KravchukSums`. The kernel weights are a buffer, so they
     move with :meth:`~torch.nn.Module.to` and are saved in :meth:`~torch.nn.Module.state_dict`.
+    The computation runs in the wider of the dtypes of the samples and of the reference, so the
+    ``torch.float32`` samples of a sampler meet a reference in ``torch.float64`` as they are, and
+    the kernel weights are cast to that dtype and moved to the samples' device. The samples and
+    the reference must be on one device.
 
     Args:
         alpha (torch.Tensor, optional): Kernel weights over orders ``1..N``, a 1-D tensor of
@@ -170,6 +178,8 @@ class SquaredMMD(torch.nn.Module):
             raise ValueError(f"At least two reference items are required, got {n_reference}.")
         if self.alpha is not None:
             _validate_alpha(self.alpha, n_nodes)
+        dtype = torch.promote_types(spins.dtype, reference.dtype)
+        spins, reference = spins.to(dtype), reference.to(dtype)
         reference = reference.expand(*spins.shape[:-2], *reference.shape[-2:])
         between = kernel_means(_off_diagonal_distances(spins, n_nodes), n_nodes, self.alpha)
         to_reference = kernel_means((n_nodes - spins @ reference.mT) / 2, n_nodes, self.alpha)

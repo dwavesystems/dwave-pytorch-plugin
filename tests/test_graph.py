@@ -103,6 +103,60 @@ class TestGraphIndex(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected 4 edge biases"):
             self.graph.quadratic_matrix(torch.zeros(3))
 
+    def test_quadratic_from_matrix(self):
+        # The inverse of quadratic_matrix: the bias of an edge is read at (smaller index,
+        # larger index), so a symmetric matrix and its upper triangle hold the same biases
+        matrix = self.graph.quadratic_matrix(QUADRATIC)
+        torch.testing.assert_close(self.graph.quadratic_from_matrix(matrix), QUADRATIC)
+        torch.testing.assert_close(self.graph.quadratic_from_matrix(matrix.triu()), QUADRATIC)
+        torch.testing.assert_close(
+            self.graph.quadratic_from_matrix(self.graph.quadratic_matrix(QUADRATIC_2)), QUADRATIC_2
+        )
+        # entries of pairs that are not edges are not read: (d, b) and (d, c) here
+        dense = matrix.clone()
+        dense[0, 1] = dense[1, 0] = dense[0, 3] = dense[3, 0] = 7.0
+        torch.testing.assert_close(self.graph.quadratic_from_matrix(dense), QUADRATIC)
+        integers = self.graph.quadratic_from_matrix(torch.arange(16).reshape(4, 4))
+        self.assertEqual((integers.dtype, integers.tolist()), (torch.int64, [6, 11, 2, 7]))
+        for bad in (torch.zeros(4), torch.zeros(4, 3), torch.zeros(3, 3)):
+            with self.assertRaisesRegex(ValueError, r"shape \(\.\.\., 4, 4\)"):
+                self.graph.quadratic_from_matrix(bad)
+
+    def test_biases_left_out_are_the_modules_own(self):
+        # A module that holds `linear` and `quadratic` is a model: biases that are left out are
+        # its own, in every method that takes biases. A bare graph holds none.
+        class Model(GraphIndex):
+            def __init__(self, nodes, edges):
+                super().__init__(nodes, edges)
+                self.linear = torch.nn.Parameter(LINEAR.clone())
+                self.register_buffer("quadratic", QUADRATIC.clone())
+
+        model = Model(self.graph.nodes, self.graph.edges)
+        torch.testing.assert_close(model.energy(SPINS), self.graph.energy(SPINS, LINEAR, QUADRATIC))
+        torch.testing.assert_close(model.quadratic_matrix(), self.graph.quadratic_matrix(QUADRATIC))
+        expected = self.graph.effective_field(SPINS, linear=LINEAR, quadratic=QUADRATIC)
+        torch.testing.assert_close(model.effective_field(SPINS), expected)
+        torch.testing.assert_close(
+            model.excitation_energies(SPINS), 2 * SPINS * expected
+        )
+        with self.subTest("One of the two given, the other its own"):
+            torch.testing.assert_close(
+                model.energy(SPINS, quadratic=torch.zeros(4)), SPINS @ LINEAR
+            )
+            torch.testing.assert_close(
+                model.effective_field(SPINS, linear=torch.zeros(4)), expected - LINEAR
+            )
+        with self.subTest("A graph without biases of its own"):
+            for call in (
+                lambda: self.graph.energy(SPINS),
+                lambda: self.graph.energy(SPINS, LINEAR),
+                lambda: self.graph.quadratic_matrix(),
+                lambda: self.graph.effective_field(SPINS),
+                lambda: self.graph.excitation_energies(SPINS, linear=LINEAR),
+            ):
+                with self.assertRaisesRegex(TypeError, "GraphIndex holds no .* biases of its own"):
+                    call()
+
     def test_energy(self):
         torch.testing.assert_close(self.graph.energy(SPINS, LINEAR, QUADRATIC), ENERGIES)
 
@@ -186,8 +240,11 @@ class TestGraphIndex(unittest.TestCase):
             self.graph.effective_field(spins, linear=LINEAR, quadratic_matrix=coupling)
         with self.assertRaisesRegex(ValueError, "one per node"):
             self.graph.effective_field(spins, linear=torch.zeros(3), quadratic=QUADRATIC)
-        with self.assertRaisesRegex(ValueError, "`quadratic` or `quadratic_matrix`"):
+        # Biases that are left out are the module's own, which a bare graph does not hold
+        with self.assertRaisesRegex(TypeError, "no quadratic biases of its own"):
             self.graph.effective_field(spins, linear=LINEAR_2)
+        with self.assertRaisesRegex(TypeError, "no linear biases of its own"):
+            self.graph.effective_field(spins, quadratic=QUADRATIC)
         with self.assertRaisesRegex(ValueError, "not both"):
             self.graph.effective_field(spins, linear=LINEAR_2, quadratic=QUADRATIC_2, quadratic_matrix=coupling)
 

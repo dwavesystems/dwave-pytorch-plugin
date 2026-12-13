@@ -1,527 +1,914 @@
-# Baselines: moment-matched models of spins
+# Baseline models of spins: fair coins, independent spins and the dichotomized Gaussian
 
-You have a sample of binary data (rows of spins in $\{-1,+1\}^{dim}$ from a QPU, a Boltzmann
-machine, an autoencoder's codes) and a generative model you would like to credit with having
-learned its structure. A kernel score (a distance between two samples' distributions built from
-a kernel, [`dwave.plugins.torch.evaluation`](evaluation.md)) measures how far the model's
-samples sit from the data, but a distance alone cannot say how much of the structure it
-reproduces was *cheap*: the per-spin means and the pairwise correlations of any sample can be
-matched by a classical model that knows nothing else, and a model that only matches them looks
-impressive when read against the uniform distribution. How much of the data's measured structure
-survives once means and pairwise correlations are accounted for? The module
-`dwave.plugins.torch.models.baselines` supplies the three baselines that answer the question,
-weakest first: fair coins, independent per-spin means, and the **dichotomized Gaussian**, the
-signs of a latent multivariate normal, which matches the sample's per-spin means and pairwise
-spin correlations exactly (up to a smoothing of order $1/N$, below), at any margins, whenever a
-member of the family can. All three sit behind one `fit(x)` / `sample(n, generator=None)`
-interface and are `torch.nn.Module`s, so `.to(device)`, `state_dict` and `load_state_dict`
-apply. A candidate model's score is then read against the strongest cheap baseline instead of
-against noise: whatever the dichotomized Gaussian already captures, the candidate cannot claim
-as learned.
+This page is the formal reference of the baseline models of `dwave.plugins.torch.models`: the
+input and output contract, the definitions, the method of the dichotomized Gaussian with its
+proofs, the limitations and the bibliography. The quick start, with a runnable example and its
+figure, is the section [Baselines](../dwave/plugins/torch/models/README.md#baselines) of the
+module's README.
 
-## Quickstart
+A kernel score measures how far the samples of a generative model of binary data sit from
+held-out data. Here it is the squared maximum mean discrepancy (MMD) that
+[evaluation.md](evaluation.md) defines. On its own, the score cannot tell structure that a model
+had to learn from structure that comes for free. The means of the variables and their pairwise
+correlations can, as a rule, be matched without any training, by a model that knows nothing
+else. The module `dwave.plugins.torch.models.baselines` supplies three such models of *spins*
+(binary variables coded $-1$ or $+1$) behind one `fit` / `sample` interface. `UniformBernoulli`
+matches nothing. `IndependentBernoulli` matches the mean of every spin. `DichotomizedGaussian`,
+the signs of a correlated normal vector, matches the means and, when its fit is *clean*, the
+$2 \times 2$ table of every pair of spins. A clean fit is one whose record, `fit_info`, counts
+no single-sign column, no pair capped or unsolved and no projection; *Diagnostics* below explains
+each. Use the baselines whenever a score is offered as evidence that a model under evaluation,
+the *candidate*, has learned structure. Fit them on the sample the candidate was trained on, and
+score their draws exactly as you score the candidate's. Then report the candidate's score as a
+*margin*: a baseline's score minus its own, under each kernel of the evaluation. A candidate
+that beats the dichotomized Gaussian nowhere has shown nothing that a thresholded normal vector
+with the data's means and pairwise correlations does not already explain.
+
+## Example data
+
+The snippets of this page run in order and share their names. They share one synthetic law of
+eight spins, of which the first snippet draws two samples. Nothing is seeded, so the digits
+change a little from run to run.
 
 ```python
 import torch
-from dwave.plugins.torch.evaluation import Evaluator
-from dwave.plugins.torch.models import BASELINES, DichotomizedGaussian
 
-# x_train, x_val, x_test: floating spin matrices in {-1, +1}, shape (rows, dim), one dim
-dim = x_train.shape[1]
-evaluator = Evaluator(x_train, x_val, x_test, block_size=1024)
-data, data_se = evaluator.uniform_score("test")   # data vs uniform: [0] the evaluator's headline
-                                                  # kernel (its summary over all orders), [k] the
-                                                  # interaction order k (k-spin parities, below)
 
-for name, make in BASELINES.items():              # "uniform", "bernoulli", "dichotomized"
-    model = make(dim)
-    model.fit(x_train)                            # moment-match the training split
-    draw = model.sample(x_test.shape[0])          # float32 spins in {-1, +1}, shape (rows, dim)
-    scores, se = evaluator.score(draw.to(x_test.dtype), "test")   # the evaluator casts nothing
-    captured = 1 - scores / data                  # 1 = all of the data's structure, 0 = none
-    print(f"{name:12s} order 2: {captured[2]:.3f}   headline: {captured[0]:.3f}")
+def draw(rows):
+    """Synthetic data: 8 spins with unequal means, pairwise correlations and a three-spin term."""
+    latent = 0.8 * torch.randn(rows, 1) + 0.6 * torch.randn(rows, 8) + torch.linspace(-0.6, 0.6, 8)
+    spins = torch.where(latent >= 0, 1.0, -1.0)
+    keep = torch.where(torch.rand(rows) < 0.9, 1.0, -1.0)
+    spins[:, 7] = spins[:, 0] * spins[:, 1] * keep  # spin 0 times spin 1, flipped in 10% of rows
+    return spins.double()
 
-model = DichotomizedGaussian(dim)                 # or DichotomizedGaussian(dim, device="cuda")
-model.fit(x_train)
-print(model.fit_info)                             # inversion and projection diagnostics, see below
-torch.save(model.state_dict(), "dichotomized.pt")  # persist a fit rather than regenerate it
 
-reloaded = DichotomizedGaussian(dim)              # construct on the target device first: the load
-reloaded.load_state_dict(torch.load("dichotomized.pt"))  # copies into the buffers where they live
+train, test = draw(8192), draw(8192)               # fit on one sample, score against the other
 ```
 
-`python examples/baselines.py --outdir docs/media` fits every baseline on a synthetic 12-spin
-sample, scores them with the evaluator, prints the captured fractions, and redraws the two
-figures of this document (offline, seconds).
+## Input and output contract
 
-**Input contract.** Every `fit(x)` takes one tensor `x` of shape `(N, dim)` with `dim` the spin
-count given at construction, at least one row, and every entry $-1$ or $+1$ (any real or integer
-dtype). Anything else raises `ValueError`. Rows are treated as independent draws from one distribution. `fit` writes the
-estimate into the model in place and tracks no gradients, so a model is fitted once and then only
-sampled.
+The five public names, `UniformBernoulli`, `IndependentBernoulli`, `DichotomizedGaussian`,
+`Baseline` and `BASELINES`, are importable from `dwave.plugins.torch.models`, which re-exports the
+module. The three classes subclass `torch.nn.Module` and expose the same two methods, `fit(x)` and
+`sample(n, generator=None)`. Below, `N` is the number of rows of the fitted sample and `dim` the
+number of spins per row. *Latent* quantities belong to the normal vector behind the signs, and
+*smoothed* frequencies carry a small pseudo-count (*Methods*).
 
-**Output contract.** Every `sample(n, generator=None)` returns `n` rows of float32 spins in
-$\{-1,+1\}$, shape `(n, dim)`, on the model's device, detached from autograd; in the dichotomized
-Gaussian a latent value of exactly zero becomes $+1$. The optional `generator` is a `torch.Generator` on that same device (a CPU generator cannot
-draw on a CUDA model). The module seeds nothing itself: pass a generator, or save and load a fit or a draw that must
-be identical across processes (`state_dict` for the fit, the tensor for the draw).
+### The three classes
 
-**The three baselines** (`BASELINES` maps the name to the constructor, weakest first; each
-constructor takes `dim` alone, so use the class directly to pass `device`):
-
-| name | class | `fit` matches | `sample` draws |
+| | `UniformBernoulli(dim)` | `IndependentBernoulli(dim)` | `DichotomizedGaussian(dim, device=None)` |
 |---|---|---|---|
-| `"uniform"` | `UniformBernoulli(dim)` | nothing (validates `x`) | fair coins per entry |
-| `"bernoulli"` | `IndependentBernoulli(dim)` | each per-spin mean | independent spins with those means |
-| `"dichotomized"` | `DichotomizedGaussian(dim, device=None)` | each per-spin mean and each pairwise spin correlation | $\operatorname{sign}(\mu + L\varepsilon)$, $\varepsilon \sim \mathcal N(0, I)$, $LL^\top = R$ |
+| Name in `BASELINES` | `"uniform"` | `"bernoulli"` | `"dichotomized"` |
+| A drawn row | independent fair coins | independent spins, spin `i` being $+1$ with probability `p[i]` | the signs of a correlated normal vector with mean vector `mu` and correlation matrix `corr` |
+| `fit` stores | nothing: it only validates its input | `p`, the frequency of $+1$ in each column, unsmoothed | `mu` and `corr`, matched to the smoothed frequencies and, in a clean fit, to the smoothed pairwise tables, and the diagnostics `fit_info` |
+| `state_dict()` holds | `anchor`, an empty float32 buffer that only carries the device | `p`, a `(dim,)` float32 `torch.nn.Parameter` | the buffers `mu`, `(dim,)` float64, and `corr`, `(dim, dim)` float64 |
+| Draws before any `fit` | fair coins | spins at random probabilities: `p` starts uniform on $[0, 1)$ | fair coins: `mu` starts at zero, `corr` at the identity |
+| Created on | torch's default device | torch's default device | `device`; `None`, the default, means torch's default device |
 
-- `UniformBernoulli` holds a zero-size buffer so that `.to(device)` moves the sampling device;
-  it needs no `fit`.
-- `IndependentBernoulli.p` is an `nn.Parameter` of shape `(dim,)` — a parameter only so that it
-  moves and persists with the module; nothing trains it — holding the probability of $+1$ per
-  spin. Until `fit` it holds arbitrary values in $(0, 1)$; `fit` sets it to $(1 + \bar s_i) / 2$
-  from the per-spin means $\bar s_i$, unsmoothed, so a spin that is constant in `x` stays
-  constant in every draw.
-- `DichotomizedGaussian` keeps two float64 buffers, `mu` of shape `(dim,)` (the latent means,
-  which are also the thresholds $\Phi^{-1}(p_i)$ of the per-spin probabilities $p_i$ of $+1$)
-  and `corr` of shape `(dim, dim)` (the latent correlation matrix $R$, unit diagonal, positive
-  definite). Before `fit` they are zero and the identity, so an unfitted model draws fair coins.
-  `fit` computes in float64 on the buffers' device (batches of `x` are moved there), and
-  `sample` draws there in float64 before casting the signs to float32. The estimate is exact at
-  any margins: it does not assume zero means.
+Every class also stores `dim` as an integer attribute, which `repr(model)` shows. Only
+`DichotomizedGaussian` validates it: `dim < 1` raises `ValueError`. `p` is a `Parameter`, so it
+appears in `model.parameters()`; no method gives it a gradient, and `sample` detaches it. Only
+`DichotomizedGaussian` has `fit_info`. It is the one record of a fit, and only of a fit made by
+`fit` on that object: a model restored with `load_state_dict` has an empty one until you set it.
 
-**`DichotomizedGaussian.fit_info`** is a plain dictionary (not part of `state_dict`; empty until
-the first `fit`) rewritten by every `fit`; `boundary_pairs`, `nonconverged_pairs` and
-`projection_iterations` are counts, the rest floats:
+### `fit(x)`
 
-| key | meaning |
-|---|---|
-| `boundary_pairs` | pairs whose target probability lay outside what a latent correlation of magnitude $0.9999$ can produce, by more than the solve's tolerance; their $\rho_{ij}$ is the capped value |
-| `nonconverged_pairs` | pairs whose Newton–bisection solve neither reached the probability tolerance $10^{-12}$ nor narrowed its bracket below $10^{-10}$ within 100 rounds |
-| `max_probability_residual` | the largest $\lvert \Phi_2(\mu_i, \mu_j; \rho_{ij}) - p_{ij} \rvert$ over all pairs at the returned $\rho_{ij}$ (for a capped pair, against the clamped target, so zero) |
-| `projection_iterations` | rounds of the nearest-correlation projection; $0$ when the pairwise matrix was already a correlation matrix |
-| `projection_residual` | the projection's final relative change; $0$ when no projection ran |
-| `projection_max_change` | the largest change the projection made to any latent correlation |
+- **Input.** `x` is a `torch.Tensor` of shape `(N, dim)` with `N >= 1`, in any floating-point or
+  integer dtype, on any device. Every entry must be exactly `-1` or `+1`. `fit` does not convert:
+  turn bits `b` into spins yourself, as `2.0 * b - 1`. The float literal matters, because an
+  unsigned integer tensor would wrap. A list, a NumPy array or a boolean tensor fails inside torch
+  with another exception type: convert it first.
+- **Effect.** `fit` returns `None` and replaces whatever an earlier `fit` stored; nothing
+  accumulates across calls. It draws no random number, so the same `x` gives the same fit.
+- **Errors.** `ValueError` when `x` is not two-dimensional with `dim` columns, when it has no
+  rows, or when any entry is not $\pm 1$. Zeros, soft values strictly between the two spins, and
+  NaN all count as such entries. The check comes first, so a rejected input leaves the previous
+  fit untouched.
+- **Devices.** `x` may live on another device than the model. `DichotomizedGaussian` computes on
+  its own device, in the dtype of its buffers (float64 as constructed), and moves `x` there 4,096
+  rows at a time (0.3 GiB per batch at 10,000 spins). A sample too large for the GPU can
+  therefore stay on the CPU.
 
-Read `projection_max_change` after every fit: the projection is what keeps `corr` a valid
-correlation matrix, but any latent correlation it moves is one whose spin correlation the model
-no longer reproduces (the section *When the pairwise matrix is not a correlation matrix*
-below). The fit warns (`RuntimeWarning`) in three cases — a spin constant in `x` (its mean is
-smoothed and its correlations are set to zero), pairs at the correlation cap or not converged,
-and a projection that stopped at its iteration limit — but a large, converged projection change
-is reported only through `fit_info`.
+### `sample(n, generator=None)`
 
-## The family and its link function
+- **Output.** `n` is the number of rows to draw, zero or more. The result is a new `(n, dim)`
+  float32 tensor whose entries are `-1.0` or `+1.0`, on the model's device, detached from
+  autograd. `DichotomizedGaussian` maps a latent value of exactly zero to `+1`.
+- **Generator.** `generator` is an optional `torch.Generator`; `None`, the default, uses torch's
+  global generator. It must live on the model's device, which is the device of `corr`, `p` or
+  `anchor`; otherwise torch raises `RuntimeError`. A draw advances the generator, and a generator
+  put back into the same state returns the same rows. A seeded generator therefore repeats a draw
+  on its device; torch's CPU and GPU generators produce different streams.
+- **Repeated draws.** `DichotomizedGaussian` computes the Cholesky factor of `corr` at the first
+  draw and keeps it until `corr` changes: after a `fit`, a `load_state_dict`, a move to another
+  device, or a write into the buffer. If you overwrite `corr` with a matrix that is not positive
+  definite (one with an eigenvalue at or below zero), `sample` raises `RuntimeError`.
 
-The dichotomized Gaussian is the distribution of $s = \operatorname{sign}(X)$ for a latent
-vector $X \sim \mathcal N(\mu, R)$ with a correlation matrix $R$ ([Emrich & Piedmonte,
-1991](https://doi.org/10.1080/00031305.1991.10475828); [Cox & Wermuth,
-2002](https://doi.org/10.1093/biomet/89.2.462); [Macke et al.,
-2009](https://doi.org/10.1162/neco.2008.02-08-713), who named it). Signs do not see the latent
-scale — $\operatorname{sign}(\mu_i + \sigma_i Z_i) = \operatorname{sign}(\mu_i / \sigma_i + Z_i)$
-— so the identifiable parameters are the standardized means and the correlations, which is why
-$R$ has a unit diagonal. Every per-spin mean and every pairwise correlation of the spins is a
-smooth function of these parameters, and matching them is the whole fit.
+A fitted model, a generator on its device, and a repeated draw:
 
-The link between a latent correlation $\rho$ and the spin correlation $r$ it produces is
-simplest at zero means, where Sheppard's theorem ([Sheppard,
-1899](https://doi.org/10.1098/rsta.1899.0003)) gives
+```python
+from dwave.plugins.torch.models import DichotomizedGaussian
 
-$$
-r = \mathbb E[s_i s_j] = \frac{2}{\pi} \arcsin \rho ,
-$$
-
-a curve that lies below the identity for every $0 < \rho < 1$: a latent correlation of $0.5$
-produces a spin correlation of only $0.33$, and the spins recover the full latent correlation
-only at $\rho \in \{-1, 0, 1\}$.
-
-![Two panels. Left: the spin correlation r = (2/π) arcsin ρ against the latent correlation ρ, an S-shaped curve under the dashed identity line for positive ρ and above it for negative ρ, meeting the identity at −1, 0 and 1. Right: the realized spin correlation against the target spin correlation r for the two matches — the tetrachoric match is the diagonal, the spin-space match is the curve (2/π) arcsin r between the diagonal and zero.](media/link_function.png)
-
-*Left: the link. The spin correlation the family realizes from a latent correlation $\rho$ at
-zero means; the dashed line is the identity. Right: what each moment match realizes for a target
-spin correlation $r$. The **spin-space match** — the sample's spin mean and spin covariance used
-as if they were the latent mean and covariance, the natural first attempt at this family — sets
-$\rho = r$ and therefore realizes $(2/\pi) \arcsin r$, closer to zero than the diagonal at every
-$0 < \lvert r \rvert < 1$. The **tetrachoric match** — after Pearson's term for the latent
-correlation behind a $2 \times 2$ table, next section — inverts the link, $\rho = \sin(\pi r / 2)$,
-and realizes exactly $r$. The panel is the zero-mean picture; `DichotomizedGaussian.fit`
-performs the same inversion at any margins.*
-
-The spin-space match is not one of the baselines (`examples/baselines.py` builds it with its
-own sampler, as the foil), because it is systematically wrong in a way that is easy to mistake for a property
-of the data: it reproduces about $0.87$ of the pairwise structure of a weakly correlated sample
-and more of a strongly correlated one, never all of it (the section *What a pairwise match
-captures, by interaction order* quantifies this). The tetrachoric match is what `fit` computes.
-
-## Matching at any margins: the tetrachoric solve
-
-With nonzero means the link is no longer a one-line formula, but the matching problem stays
-exactly solvable pair by pair. For spins $i$ and $j$ the data are a $2 \times 2$ table of sign
-counts, three of whose four cells are free once the row count is known; the pair has exactly
-three parameters, $\mu_i$, $\mu_j$ and $\rho_{ij}$. The per-spin probability of $+1$ fixes the
-mean,
-
-$$
-p_i = \Pr(s_i = +1) = \Pr(X_i \ge 0) = \Phi(\mu_i) \quad\Longrightarrow\quad \mu_i = \Phi^{-1}(p_i),
-$$
-
-with $\Phi$ the standard normal distribution function, and the joint probability of two $+1$
-signs fixes the correlation through the bivariate normal distribution function $\Phi_2$:
-
-$$
-p_{ij} = \Pr(s_i = +1,\, s_j = +1) = \Phi_2(\mu_i, \mu_j;\, \rho_{ij}) .
-$$
-
-Because $\Phi_2$ is strictly increasing in $\rho$ and sweeps the whole interval of
-probabilities a pair with margins $p_i, p_j$ can have (the Fréchet–Hoeffding bounds
-$\max(0, p_i + p_j - 1) \le p_{ij} \le \min(p_i, p_j)$) as $\rho$ runs from $-1$ to $1$, every
-table has exactly one solution. This is Pearson's **tetrachoric correlation** ([Pearson,
-1900](https://doi.org/10.1098/rsta.1900.0022)), the latent correlation of a bivariate normal
-that reproduces an observed $2 \times 2$ table, and the reason the fit is *exact*: it reproduces
-every smoothed pairwise table, hence every per-spin mean and every pairwise spin correlation of
-the smoothed sample, and since the table is the pair's sufficient statistic this method-of-moments
-estimate is also the pair's maximum-likelihood estimate ([Olsson,
-1979](https://doi.org/10.1007/BF02296207)).
-
-`fit` proceeds in four steps; the flowchart shows where each quantity comes from.
-
-```mermaid
-flowchart LR
-    X["spin matrix x, N × d"] --> C["sign counts per spin and per pair"]
-    C --> S["Jeffreys smoothing: 1/4 pseudo-count per table cell"]
-    S --> M["means: mu_i = Phi^-1(p_i)"]
-    S --> T["pairs: solve Phi_2(mu_i, mu_j; rho_ij) = p_ij"]
-    M --> T
-    T --> P["nearest correlation matrix (Higham, eigenvalue floor 1e-4)"]
-    P --> R["mu, corr, fit_info"]
-    R --> D["sample: sign(mu + L eps), L L^T = corr"]
+model = DichotomizedGaussian(8)
+model.fit(train)
+generator = torch.Generator(device=model.corr.device)  # a generator on the model's device
+state = generator.get_state()
+first = model.sample(4, generator=generator)           # the draw advances the generator
+generator.set_state(state)
+assert torch.equal(first, model.sample(4, generator=generator))  # same state, same rows
+assert first.shape == (4, 8) and first.dtype == torch.float32
 ```
 
-1. **Counts.** One pass over `x` in batches of 4096 rows accumulates the column sums
-   $\sum_n s_{ni}$ and the Gram matrix $\sum_n s_{ni} s_{nj}$ in float64 — exact integers — from
-   which $n_i^{+} = (N + \sum_n s_{ni}) / 2$ and
-   $n_{ij}^{++} = (N + \sum_n s_{ni} + \sum_n s_{nj} + \sum_n s_{ni} s_{nj}) / 4$.
-2. **Smoothing.** Every $2 \times 2$ table receives a pseudo-count of $1/4$ per cell, so
-   $p_i = (n_i^{+} + 1/2) / (N + 1)$ and $p_{ij} = (n_{ij}^{++} + 1/4) / (N + 1)$. A quarter per
-   cell is the amount that gives each *margin* the Jeffreys prior of a binomial ([Jeffreys,
-   1946](https://doi.org/10.1098/rspa.1946.0056)), a half per sign; the smoothed joint table
-   then has the smoothed margins as its own margins, its four cells are all positive, and every
-   target lies strictly inside the Fréchet–Hoeffding bounds, so a solution with
-   $\lvert \rho_{ij} \rvert < 1$ always exists. The smoothing biases each probability by
-   $O(1/N)$ and keeps a spin that is never negative in the sample from being given a mean of
-   $+\infty$.
-3. **Inversion.** The means are $\Phi^{-1}$ of the smoothed margins. Each pair's $\rho_{ij}$ is
-   found by a safeguarded Newton iteration on $\Phi_2(\mu_i, \mu_j; \rho) - p_{ij}$, vectorized
-   over all pairs in chunks of $32{,}768$: the derivative is the bivariate normal density
-   (Plackett's identity, *Methods*), each step is accepted only if it lands strictly inside the
-   current bracket and is otherwise replaced by the bracket's midpoint, and the bracket itself
-   shrinks by the sign of the residual. The iteration starts at the sine match of the table's
-   phi coefficient (the Pearson correlation of the two $\pm 1$ columns), which is the exact
-   answer at zero means, and stops when the residual falls below $10^{-12}$ in probability or
-   the bracket below $10^{-10}$ in $\rho$ — five orders below the sampling resolution
-   $1/\sqrt{N}$ of any sample under $10^{10}$ rows. Solutions are capped at
-   $\lvert \rho \rvert \le 0.9999$, the correlation the quadrature order is calibrated for; a
-   target beyond it is clamped, and counted in `boundary_pairs` when it lies beyond by more than
-   the tolerance. A spin with only one sign in `x`
-   gets its smoothed mean and zero correlations, with a warning: its smoothed tables would invert,
-   but a column without variation carries no information about dependence, so they would only
-   report the prior.
-4. **Projection**, the next section.
+### Diagnostics: `fit_info`
 
-## When the pairwise matrix is not a correlation matrix
+`DichotomizedGaussian.fit` records what it met in the data and what its solver and its projection
+did. `fit` sets aside the columns that hold a single sign, and solves one equation per remaining
+pair of spins for the pair's latent correlation, which it caps at 0.9999 in magnitude. It then
+replaces the matrix of solutions by the nearest *valid* correlation matrix: symmetric, with a
+unit diagonal and every eigenvalue at least $10^{-4}$. This projection runs in sweeps.
+`fit_info` is an empty `dict` before the first `fit`. Afterwards it holds seven Python numbers,
+in this order:
 
-Each $\rho_{ij}$ is solved on its own, so the assembled matrix is symmetric with a unit
-diagonal but need not be positive semidefinite — because of sampling noise in the tables, or
-because the data's pairwise structure is one that no Gaussian can carry. The second case is a
-structural limit of the family, not a finite-sample artefact: not every correlation matrix a
-binary distribution can realize is the image, under the arcsine link, of a correlation matrix
-([Macke et al., 2009](https://doi.org/10.1162/neco.2008.02-08-713) discuss this). Take four
-spins, uniform over the six rows with exactly two $+1$ signs. Every mean is zero and every
-pairwise spin correlation is exactly $-1/3$ (the spins always sum to zero), a perfectly valid
-binary distribution — but the tetrachoric image of $-1/3$ is $\rho = \sin(-\pi/6) = -1/2$ on
-every pair, and a $4 \times 4$ matrix with $-1/2$ off the diagonal has the eigenvalue
-$1 + 3 \cdot (-1/2) = -1/2$. For three spins with zero means the two feasible sets coincide
-(each facet of the polytope of correlation matrices binary variables can realize — the *cut
-polytope* of combinatorial optimization, bounded for three variables by the triangle
-inequalities $r_{23} \ge r_{12} + r_{13} - 1$, its permutations, and $r_{12} + r_{13} + r_{23} \ge -1$
-— maps onto a singular latent matrix), so this gap first opens at four spins. With
-nonzero means it opens at three: three spins of which exactly one is $+1$ in every row are
-mutually exclusive events, each pair has $p_{ij} = 0$ and a tetrachoric correlation at the
-boundary $-1$, and three latent variables cannot all be perfectly anticorrelated with one
-another.
+| Key | Type | Meaning | In a clean fit |
+|---|---|---|---|
+| `constant_columns` | `int` | Columns of `x` that hold a single sign. Each keeps a latent mean from its smoothed frequency, and its correlations with every other spin are left at zero. | `0` |
+| `boundary_pairs` | `int` | Pairs whose table asks for a latent correlation beyond the cap. Each is stored at the cap. | `0` |
+| `nonconverged_pairs` | `int` | Pairs whose solve had not converged after its limit of 100 rounds. | `0` |
+| `max_probability_residual` | `float` | Largest gap, over the pairs, between the probability of two $+1$ that a pair's solved correlation gives and the smoothed frequency it was solved for. It is measured before the projection, and a pair stored at the cap contributes zero whatever its true gap. It says how well the solver worked, not how well the stored model fits. | at most `1e-12`; up to `6e-10` for a pair that stopped on its bracket width (*Methods*) |
+| `projection_iterations` | `int` | Sweeps of the projection. `0` means that the matrix of solutions was already valid and is stored unchanged. | `0` |
+| `projection_residual` | `float` | Relative change of the last sweep: `0.0` without a sweep, at most `1e-8` after convergence, larger only when the limit of 2,000 sweeps was reached. | `0.0` |
+| `projection_max_change` | `float` | Largest absolute difference between a pair's solution and the latent correlation stored in `corr`: what the projection moved. It does not include what the cap or a single-sign column changed. | `0.0` |
 
-`fit` therefore replaces the assembled matrix by the **nearest correlation matrix** in the
-Frobenius norm, computed by Higham's alternating projections ([Higham,
-2002](https://doi.org/10.1093/imanum/22.3.329)) between the positive-semidefinite cone — with
-an eigenvalue floor of $10^{-4}$, so the result is positive definite and its Cholesky factor
-exists — and the unit-diagonal affine space, for at most 2000 rounds or until the relative
-change falls below $10^{-8}$. The distance is measured on the latent correlations, not on the
-spin correlations. In the four-spin example the projection moves every off-diagonal entry from
-$-1/2$ to about $-1/3$ (`projection_max_change` $\approx 0.17$), and the projected model
-realizes spin correlations of $(2/\pi) \arcsin(-1/3) \approx -0.22$ against the data's
-$-0.33$: the fit is a valid member of the family, and the nearest one on the latent scale, but
-it no longer reproduces those pairwise correlations. Sampling noise alone produces changes on
-the scale of a correlation's own sampling error — about $1/\sqrt{N}$ when $dim \ll N$, larger as
-$dim$ approaches $N$ — and then the projected fit still reproduces the data's correlations to
-within their uncertainty. When the change is well beyond that scale the family is the wrong
-shape for the data, and the honest reading is that no dichotomized Gaussian, hence no "just
-pairwise" Gaussian surrogate, reaches that structure.
+A fit is *clean*, and every pairwise table of the smoothed sample is matched, when its four
+counts are zero: `constant_columns`, `boundary_pairs`, `nonconverged_pairs` and
+`projection_iterations`. The record alone tells:
 
-## What a pairwise match captures, by interaction order
+```python
+info = model.fit_info
+for key, value in info.items():
+    print(f"{key:26s}{value}")
+counts = ("constant_columns", "boundary_pairs", "nonconverged_pairs", "projection_iterations")
+clean = all(info[key] == 0 for key in counts)
+assert clean  # the fit of the example data matches every pairwise table
+```
 
-Under the kernel scores of [`dwave.plugins.torch.evaluation`](evaluation.md), a model's distance from the data decomposes by
-**interaction order**: order $1$ is the per-spin means, order $2$ the pairwise correlations,
-order $k$ the $k$-way parities $\mathbb E[\prod_{i \in S} s_i]$ over sets $S$ of $k$ spins.
-Call the data's order-$k$ distance from the uniform distribution its order-$k$ **weight** (the
-structure there is to capture) and the model's order-$k$ distance from the data its order-$k$
-**misfit**. The **captured fraction** at order $k$ is one minus the misfit divided by the weight:
-$1$ means the model reproduces all of the data's order-$k$ structure, $0$ none of it.
+```text
+constant_columns          0
+boundary_pairs            0
+nonconverged_pairs        0
+max_probability_residual  1.7486012637846216e-15
+projection_iterations     0
+projection_residual       0.0
+projection_max_change     0.0
+```
 
-![Captured fraction of the data's order-k weight against the interaction order k = 2, 4, 6, 8 for a synthetic 12-spin zero-mean dichotomized Gaussian. The tetrachoric match runs along 1 at every order with error bars that widen at orders 6 and 8. The spin-space match falls from about 0.87 at order 2 to about 0.4 at order 8, with widening error bars. A dotted heuristic curve 1 − (1 − (2/π)^(k/2))² runs from about 0.87 at order 2 down to 0.3 at order 8, at or below the spin-space match.](media/captured_by_order.png)
+### Warnings
 
-*The synthetic sample of `examples/baselines.py`: 12 spins with zero means, drawn from the family itself, scored on
-the orders the sample resolves — those where the data's own order-$k$ weight exceeds three
-standard errors (a zero-mean law has no odd-order structure). The tetrachoric
-match (`DichotomizedGaussian.fit`) captures the data's structure at every order, and the error
-bars ($\pm 2$ standard errors) widen with the order because the data's own order-$k$ weight
-shrinks toward the noise floor. The spin-space match captures about $0.87$ of the order-2
-weight and progressively less at higher orders. The dotted curve is the leading-order prediction
-$1 - (1 - (2/\pi)^{k/2})^2$ for weak correlations, a lower bound at order 2 that the measured
-curve barely exceeds there (the excess is of second order in the correlations) and clearly
-exceeds beyond, since the sample's correlations are not weak.*
+Only `DichotomizedGaussian.fit` warns. Each warning is a `RuntimeWarning`, the fit completes in
+every case, and `fit_info` records each case. The absence of a warning does not mean a clean fit:
+a projection that converges is silent, whatever it moved.
 
-Two readings follow, one for each match.
+| Message begins | Cause | What the fit stored | Recorded in `fit_info` as |
+|---|---|---|---|
+| `m variables contain only one sign` | `m` columns of `x` are constant | A latent mean at the smoothed frequency, which gives the missing sign the probability $1 / (2(N + 1))$, and zero correlation with every other spin | `constant_columns` |
+| `tetrachoric inversion reached the correlation boundary for b pairs and did not converge for c pairs` | In the per-pair solve, `b` pairs of spins are nearly identical or nearly opposite, and `c` solves ran out of rounds | $\pm 0.9999$ for a boundary pair, the last iterate for an unconverged one | `boundary_pairs`, `nonconverged_pairs` |
+| `the correlation projection stopped after 2000 iterations` | The projection reached its limit of sweeps short of its tolerance | A positive definite correlation matrix that is not the nearest valid one | `projection_iterations` at 2000, `projection_residual` above `1e-8` |
 
-**The spin-space match under-realizes every order.** At leading order in weak correlations, the
-order-$k$ parity of a zero-mean dichotomized Gaussian is a sum over pairings of the $k$ spins of
-products of $k/2$ pairwise spin correlations (keep the leading term of the expansion of
-$\operatorname{sign}$ in Hermite polynomials for each spin, then factor the Gaussian moment into
-pairwise covariances — Isserlis' theorem, Wick's theorem in physics). The spin-space match replaces each latent
-correlation by $(2/\pi)$ times itself, so it scales the order-$k$ parity by $(2/\pi)^{k/2}$ and
-captures the fraction $1 - (1 - (2/\pi)^{k/2})^2$ of the order-$k$ weight: $0.87$ at order $2$,
-$0.65$ at order $4$, $0.45$ at order $6$. At order $2$ this is exact for weak correlations and
-a lower bound otherwise, because $\arcsin r / r$ grows with $\lvert r \rvert$.
+Two flaws planted in the example data raise the first two:
 
-**The tetrachoric match reproduces order 2 by construction and the rest by inheritance.** Its
-higher-order structure is whatever the Gaussian orthants imply from the fitted means and
-correlations (an orthant is the region of $\mathbb R^d$ with one sign pattern; its probability
-under the latent normal is the probability of that spin row) — which is exactly right when the data come from the family, as in the figure, and
-otherwise a specific, non-tunable guess. The dichotomized Gaussian is *not* the maximum-entropy
-distribution with the fitted moments (that is the Ising model); its parities are the Gaussian
-orthant probabilities and nothing more. It has no free higher-order parameters at all: for three
-spins with $s_3 = s_1 s_2$ and fair, independent $s_1, s_2$ — every pairwise correlation zero,
-the triple parity identically $+1$ — `fit` returns $\mu \approx 0$ and $R \approx I$, and the
-fitted model's triple parity is $\approx 0$. Structure that shows up at orders $3$ and above in
-the captured-fraction ladder, after the dichotomized Gaussian has taken what it can, is the part
-of the data a candidate model may genuinely claim.
+```python
+import inspect
+import warnings
+
+flawed = train.clone()
+flawed[:, 2] = 1.0             # a column with a single sign
+flawed[:, 5] = flawed[:, 4]    # two identical columns
+probe = DichotomizedGaussian(8)
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    line_of_call = inspect.currentframe().f_lineno + 1
+    probe.fit(flawed)
+for warning in caught:
+    print(f"{warning.category.__name__}: {warning.message}")
+
+assert len(caught) == 2
+assert all(warning.lineno == line_of_call for warning in caught)  # both point at the call of fit
+assert probe.fit_info["constant_columns"] == 1 and probe.fit_info["boundary_pairs"] == 1
+rows = probe.sample(8192)
+agreement = float((rows[:, 4] == rows[:, 5]).float().mean())
+assert 0.99 < agreement < 1.0  # the model's two copies differ in about 0.5% of rows
+```
+
+```text
+RuntimeWarning: 1 variables contain only one sign; their means are regularized by the Jeffreys prior and their correlations are set to zero
+RuntimeWarning: tetrachoric inversion reached the correlation boundary for 1 pairs and did not converge for 0 pairs; inspect fit_info
+```
+
+Python attributes each of these warnings to the line that called `fit`, as the snippet checks.
+Its default filter then shows a warning once for each calling line and message text. Two fits on
+two lines warn twice. A loop that fits many samples from one line shows a repeated message once,
+and shows it again only when the text differs, for example in its count.
+`warnings.simplefilter("always", RuntimeWarning)` shows every repeat. In a loop over fits, do not
+rely on the warnings: read `fit_info` after every fit.
+
+### Devices and dtypes
+
+The models move like any module: `.to(device)` moves the state, and `sample` then draws on that
+device. `fit_info` is kept through a move and through `copy.deepcopy`. A sketch, in which `dim`,
+`x_on_cpu` and `n` stand for your own values:
+
+```
+model = DichotomizedGaussian(dim, device="cuda")   # or DichotomizedGaussian(dim).to("cuda")
+model.fit(x_on_cpu)                                # rows travel to the GPU 4,096 at a time
+rows = model.sample(n, generator=torch.Generator(device="cuda"))
+```
+
+Keep the buffers of `DichotomizedGaussian` in float64, as constructed. After `.float()` the model
+still samples, but `fit` runs its projection in float32, where the stopping tolerance of `1e-8`
+lies below rounding: a projection that is needed then exhausts its 2,000 sweeps and warns.
+`.double()` casts the buffers back. An `Evaluator` casts the float32 draws to its reference's dtype
+and moves them to its device, which is exact for spins.
+
+### Saving and loading
+
+A fit of `DichotomizedGaussian` is saved as its `state_dict()`, plus two things that the state
+does not hold: `dim`, which the shape of `mu` gives back, and `fit_info`, which you save beside
+the tensors. A model that loads the state samples without refitting, on whatever device it
+lives on.
+
+```python
+import json
+import pathlib
+import tempfile
+
+with tempfile.TemporaryDirectory() as folder:
+    folder = pathlib.Path(folder)
+    torch.save(model.state_dict(), folder / "dichotomized.pt")         # mu and corr
+    (folder / "fit_info.json").write_text(json.dumps(model.fit_info))  # the diagnostics
+
+    state = torch.load(folder / "dichotomized.pt", map_location="cpu")
+    restored = DichotomizedGaussian(state["mu"].shape[0])              # dim, read from the state
+    restored.load_state_dict(state)
+    restored.fit_info = json.loads((folder / "fit_info.json").read_text())
+
+assert torch.equal(restored.mu, model.mu) and torch.equal(restored.corr, model.corr)
+assert restored.fit_info == model.fit_info and restored.sample(3).shape == (3, 8)
+```
+
+`map_location` lets torch read a file that was written on a device the loading process lacks.
+Loading `mu`, `corr` or `p` into a model of another `dim` raises `RuntimeError`.
+`load_state_dict` leaves `fit_info` as it was, so set it whenever you load into a model that was
+fitted before. `IndependentBernoulli` saves the same way, and the shape of `p` gives back its
+`dim`. `UniformBernoulli` has no state beyond its device: keep its `dim` yourself.
+
+### `Baseline` and `BASELINES`
+
+`Baseline` is the interface the three classes share, written as a `typing.Protocol`: any object
+with `fit(x) -> None` and `sample(n, generator=None) -> torch.Tensor` satisfies it. Use it as a
+type annotation. It is not runtime-checkable, so `isinstance(model, Baseline)` raises `TypeError`.
+`BASELINES` is a `dict` from the names `"uniform"`, `"bernoulli"` and `"dichotomized"`, in that
+order, to the three classes themselves. Each can be called with `dim` alone, as in the
+next section; only `BASELINES["dichotomized"]` also accepts `device`.
+
+## What each baseline's score adds
+
+The snippet fits every baseline on one sample of the example data, draws from it, and scores
+the draw against the second sample with the package's `Evaluator`.
+
+```python
+from dwave.plugins.torch.evaluation import Evaluator
+from dwave.plugins.torch.models import BASELINES
+
+evaluator = Evaluator(test, block_size=512)        # the reference sample, in 16 blocks of 512 rows
+distance, distance_se = evaluator.uniform_score()  # the data's own distance from uniform
+
+samples = {}
+for name, make in BASELINES.items():               # "uniform", "bernoulli", "dichotomized"
+    model = make(8)                                # each constructor takes dim, the spin count
+    model.fit(train)                               # an (N, dim) tensor whose entries are -1 or +1
+    samples[name] = model.sample(8192)             # an (8192, 8) float32 tensor of -1.0 and +1.0
+samples["fresh data"] = draw(8192)                 # stands in for a perfect candidate
+
+captured = {}
+print(f"{'':14s}{'headline':>15s}  order 1  order 2  order 3")
+for name, sample in samples.items():
+    scores, se = evaluator.score(sample)           # (dim + 1,) each: headline, then orders
+    captured[name] = 1 - scores / distance         # fraction of the data's distance from uniform
+    head = f"{captured[name][0]:6.3f} +- {se[0] / distance[0]:.3f}"
+    print(f"{name:14s}{head:>15s}" + "".join(f"{v:9.2f}" for v in captured[name][1:4].tolist()))
+```
+
+One run printed:
+
+```text
+                     headline  order 1  order 2  order 3
+uniform       -0.024 +- 0.024    -0.03    -0.02     0.01
+bernoulli      0.511 +- 0.012     1.00     0.04     0.01
+dichotomized   0.992 +- 0.004     1.01     1.00     0.82
+fresh data     1.005 +- 0.002     1.01     1.00     1.01
+```
+
+`evaluator.score` returns one score per kernel, and smaller is better. Entry $k \ge 1$ compares
+the sample and the reference on their order-$k$ moments $E[\prod_{i \in I} s_i]$, one for each set
+$I$ of $k$ spins: the means at $k = 1$, the means of pairwise products at $k = 2$. Entry 0, the
+headline, uses a Gaussian kernel that weighs every order. The evaluator estimates each score on
+every one of its 16 blocks of rows: `scores` holds the means over the blocks and `se` their
+standard errors. The kernels and their estimates are defined in [evaluation.md](evaluation.md).
+
+A score means something only against a reference point. `distance[k]`, from `uniform_score()`, is
+the reference sample's own distance from the uniform distribution: what a model without any
+structure misses. For $k \ge 1$ it is the mean square of the data's order-$k$ moments, the data's
+*weight* at order $k$ (its Fourier weight, in the words of the `Evaluator` docstrings). The
+*captured fraction* `1 - scores[k] / distance[k]` is 0 for a model no closer to the data than fair
+coins, and 1 for a model whose samples cannot be told from fresh data. It is an estimate: noise
+can carry it past either end, and a model worse than fair coins reads below 0. Here `distance[0]`
+is about 0.065 and the dichotomized Gaussian's `scores[0]` stays below 0.002, which gives
+captured fractions of 0.98 to 0.99.
+
+Read the table from the top. Fair coins capture nothing. The means alone carry about half of the
+headline distance and all of order 1. Means and pairwise tables together carry nearly all of the
+headline, 0.98 to 0.99, and all of order 2. They carry only about 80% of order 3: `draw` plants a
+three-spin term that no pairwise fit can see. Fresh data reach 1 at every order. The `+-` column
+is the standard error of the headline score in units of the distance: the dichotomized Gaussian
+and the fresh data sit two or three of them apart. A candidate with a headline fraction of 0.97
+would look excellent against the data alone, and would still fall short of a fit of means and
+pairs that needed no training. The same reading as code, with bounds wide enough to hold in
+every run:
+
+```python
+assert abs(captured["uniform"][0]) < 0.15     # fair coins capture nothing, up to sampling noise
+assert 0.35 < captured["bernoulli"][0] < 0.7  # the means alone: about half of the headline ...
+assert captured["bernoulli"][1] > 0.9         # ... and all of order 1
+assert captured["dichotomized"][0] > 0.95     # means and pairs: nearly all of the headline
+assert captured["dichotomized"][2] > 0.95 > captured["dichotomized"][3]  # order 2, not order 3
+```
+
+Before you trust the dichotomized row, check that its fit was clean (*Diagnostics* above). A fit
+that had to bend the pairwise tables is a weaker baseline, and it flatters the candidate.
+
+The table reads each score against two reference points: the distance of a model with no
+structure, `uniform_score()`, and the sampling noise of fresh data. The fitted baselines add
+rungs between the two, and each baseline answers one question.
+
+| Baseline | Matches | Its captured fraction answers | A candidate's margin over it shows |
+|---|---|---|---|
+| `UniformBernoulli` | nothing | Is the scoring sound? Its score is a sampled estimate of what `uniform_score()` computes exactly, so its captured fraction must read 0 within noise at every order. | that the candidate learned anything |
+| `IndependentBernoulli` | the `dim` per-spin means | How much of the data's distance from uniform comes from unequal means alone? | dependence between spins |
+| `DichotomizedGaussian` | the means and, in a clean fit, the `dim * (dim - 1) / 2` pairwise tables | How much do the means and pairwise correlations explain, together with the higher orders that a thresholded normal vector derives from them? | structure beyond what a thresholded normal vector with those pairs implies (*Limitations*) |
+
+Include `DichotomizedGaussian` whenever the claim is that a model captures dependence among
+spins: it is the strongest of the three and needs no training. Add `IndependentBernoulli` when
+the means are far from zero, to separate what they carry. Keep `UniformBernoulli` as a control.
+Ranking two candidates against each other needs no baseline. Saying what either has learned does.
+
+Four rules keep the comparison fair.
+
+1. Fit every baseline on the sample the candidate was trained on, never on the reference.
+2. Read `fit_info` after every fit of `DichotomizedGaussian` and apply the clean-fit rule of
+   *Diagnostics*. If the fit is not clean, the baseline is weaker than its name says: report its
+   nonzero counts and `projection_max_change` with the margin.
+3. Draw as many rows from a baseline as from the candidate. The `Evaluator` wants whole blocks,
+   at least eight of them and at most as many rows as the reference holds, and raises
+   `ValueError` otherwise.
+4. Read a captured fraction only at orders where the data have weight. Where `distance[k]` lies
+   within a few `distance_se[k]` of zero, the ratio is noise.
+
+A margin is best read block by block. `Evaluator.blocked` scores several samples against the same
+blocks of the reference, so the difference between two models cancels the reference's noise. The
+fresh data of the table, the stand-in for a perfect candidate, beat the dichotomized
+Gaussian at order 3 by about 0.2 of the data's weight, many standard errors. At the headline
+their margin is about 0.01 of the data's distance, often within two or three standard errors of
+zero. With data this close to pairwise, the room above the baseline is small: it is visible at
+single orders, not at the headline.
+
+```python
+blocked = evaluator.blocked(
+    {"candidate": samples["fresh data"], "baseline": samples["dichotomized"]}
+)
+gain = blocked.scores[:, 1] - blocked.scores[:, 0]  # (dim + 1, blocks): baseline minus candidate
+margin = gain.mean(dim=1) / distance                # in units of the data's distance from uniform
+margin_se = gain.std(dim=1) / blocked.num_blocks**0.5 / distance
+print(f"order 3:  {margin[3]:.2f} +- {margin_se[3]:.2f}")
+print(f"headline: {margin[0]:.3f} +- {margin_se[0]:.3f}")
+assert margin[3] > 3 * margin_se[3]
+```
+
+```text
+order 3:  0.19 +- 0.02
+headline: 0.013 +- 0.005
+```
+
+## The dichotomized Gaussian: signs of a correlated normal vector
+
+A *dichotomized Gaussian* is the law of the signs of a multivariate normal vector. Draw a normal
+vector $X$ with mean vector $\mu$ and correlation matrix $R$, and keep only the sign of each
+coordinate. The latent mean $\mu_i$ sets how often spin $i$ is $+1$, and the latent correlation
+$\rho_{ij} = R_{ij}$ sets how strongly spins $i$ and $j$ agree. The model can reproduce the
+$2 \times 2$ table of any one pair of spins, and a draw costs one normal vector per row.
+
+Taking signs weakens a correlation. The function that turns a latent correlation into a spin
+correlation is the model's *link*. At zero latent means it is $r = (2/\pi) \arcsin \rho$
+(Figure 1, left): a latent 0.5 becomes 0.33, and weak correlations shrink by the factor
+$2/\pi \approx 0.64$. To reproduce a spin correlation $r$, the fit must therefore ask for the
+stronger latent correlation $\rho = \sin(\pi r / 2)$. The latent correlation that a pair's table
+implies under this model is the pair's *tetrachoric correlation*. Giving every pair its own is
+the *tetrachoric match* of the figures, and it is what `fit` does. Away from zero means the link
+has no closed form, and `fit` solves one scalar equation per pair (*Methods*).
+
+The right panel shows what the inversion buys. The shortcut is to hand the spins' own mean and
+covariance to the sampler as if they were the latent parameters; `examples/baselines.py` calls it
+the *spin-space match*. It realizes $(2/\pi) \arcsin r$ where $r$ was asked for, so every
+correlation comes out too weak.
+
+![Two panels. Left: spin correlation against latent correlation; the solid curve runs from (-1, -1) through the origin to (1, 1), below the dashed identity line for positive latent correlation and above it for negative. Right: realized against target spin correlation; the tetrachoric match is the diagonal, and the spin-space match is a flatter dash-dotted curve that meets it only at -1, 0 and 1.](media/link_function.png)
+
+**Figure 1.** The link at zero latent means, plotted from its closed form by
+`examples/baselines.py`. Left: the link (solid) against the identity (dashed); the two agree only
+at $0$ and $\pm 1$. Right: the spin correlation that each match realizes for a target $r$. The
+tetrachoric match lands on the target (solid diagonal); the spin-space match falls short of it
+(dash-dotted).
+
+The example data show the gap. `draw` builds spins 0 and 1 from latent normals with
+correlation $0.8^2 = 0.64$. The link would give their spins a correlation of 0.44 at zero means;
+at the means of these two spins it gives 0.42. The fit recovers the latent value:
+
+```python
+pair = DichotomizedGaussian(2)
+pair.fit(train[:, :2])
+spin_correlation = float(torch.corrcoef(train[:, :2].T)[0, 1])
+latent_correlation = float(pair.corr[0, 1])
+print(f"spins {spin_correlation:.2f}, latent {latent_correlation:.2f}")
+assert abs(spin_correlation - 0.424) < 0.06 and abs(latent_correlation - 0.64) < 0.08
+```
+
+```text
+spins 0.42, latent 0.64
+```
+
+## In the model, the pairs determine every higher order
+
+The dichotomized Gaussian has no parameter beyond the means and the pairwise correlations, so
+its moments of order three and above follow from them. For data that come from the family, a
+correct pairwise match is then a match at every order, and an incorrect one loses more at each
+order. Figure 2 shows both on a synthetic sample. The tetrachoric match captures all of the
+data's weight at the orders 2, 4 and 6: the example prints 1.00 at order 2 and 1.01 at order 4.
+The spin-space match captures 0.87 at order 2 and 0.69 at order 4, and less again at order 6.
+Each of its latent correlations is too weak by a factor near $2/\pi$, and an order-$k$ moment
+multiplies $k/2$ of them (*Methods*).
+
+![Line chart of the captured fraction of the data's order-k weight at interaction orders 2, 4 and 6. The tetrachoric match stays at 1.0, with error bars that widen as the order grows. The spin-space match falls from about 0.87 at order 2 to about 0.69 at order 4 and lower at order 6, close to a dotted heuristic curve.](media/captured_by_order.png)
+
+**Figure 2.** Captured fraction of the data's order-$k$ weight for two matches fitted to one
+synthetic sample by `examples/baselines.py`. The data are a dichotomized Gaussian of 12 spins
+with zero latent means; three shared random factors and independent noise make up its latent
+correlation matrix. One sample of 32,768 rows is fitted. An independent sample of the same size
+is the reference, scored in 16 blocks of 2,048 rows. The figure shows the *resolved* orders:
+those, among the orders 1 to 8 that the example examines, where the data's own weight exceeds
+three of its standard errors. Here they are 2, 4 and 6: odd orders vanish at zero means, and
+order 8 is not resolved at this sample size.
+Bars reach two standard errors of the score to either side, in units of the data's weight.
+Triangles: `DichotomizedGaussian.fit`. Diamonds: the spin-space match. Crosses: the
+weak-correlation heuristic $1 - (1 - (2/\pi)^{k/2})^2$ for the spin-space match.
+
+For data outside the family, the same mechanism sets what the baseline can and cannot do. In a
+clean fit it reproduces orders 1 and 2; the next section says when it cannot. At higher orders it
+carries the structure that a thresholded normal vector with those pairs would have. Whatever
+else the data hold, it misses, as it misses the planted three-spin term of the example data.
+
+## Pairwise solutions need not fit together: the projection
+
+`fit` solves each pair on its own, and nothing forces the `dim * (dim - 1) / 2` solutions to be
+the correlations of one normal vector. A *correlation matrix* is symmetric with a unit diagonal
+and no negative eigenvalue (positive semidefinite). `fit` asks a little more of the matrix it
+stores: every eigenvalue must be at least $10^{-4}$, the *eigenvalue floor*. When the matrix of
+pairwise solutions fails that, `fit` stores the nearest matrix that passes. Finding it is the
+*nearest-correlation-matrix problem*; "nearest" is meant in the Frobenius norm, the root of the
+summed squared entry differences.
+
+The pairwise solutions fail to fit together for three reasons. The first is structural: some
+sets of tables cannot come from any normal vector. Take four spins whose rows are the six states
+with exactly two $+1$, equally often. Every pair of spins has correlation $-1/3$ and a
+tetrachoric correlation close to $-1/2$. Four normal variables cannot all be correlated at
+$-1/2$: their correlation matrix would have the eigenvalue $1 + 3 \cdot (-1/2) \lt 0$, and $-1/3$
+is the limit. The projection, 14 sweeps in our run, moves every latent correlation by 0.165, to
+$-0.3333$. The model's spins then correlate at $-0.216$ instead of $-0.333$:
+
+```python
+import itertools
+
+two_plus = [
+    [1.0 if spin in plus else -1.0 for spin in range(4)]
+    for plus in itertools.combinations(range(4), 2)
+]
+x = torch.tensor(two_plus).repeat(50, 1)  # 300 rows: each of the six states 50 times
+tight = DichotomizedGaussian(4)
+tight.fit(x)                              # no warning: the projection converged
+info = tight.fit_info
+print(info["projection_iterations"], round(info["projection_max_change"], 3))
+print(round(float(tight.corr[0, 1]), 4))
+assert info["projection_iterations"] > 0 and abs(float(tight.corr[0, 1]) + 0.3333) < 1e-4
+```
+
+```text
+14 0.165
+-0.3333
+```
+
+The second reason is sampling noise. Each pairwise solution carries its own estimation error, and
+enough independent errors make the matrix indefinite even when the data do come from a normal
+vector. This is the common case for wide data (*Limitations*).
+
+The third reason is a pair stored at the cap. Such a pair puts the smallest eigenvalue at or
+below the floor. The projection then runs, unless rounding leaves that eigenvalue exactly at the
+floor, as it can for exact copies of a column: those cost at most one sweep and a change near
+$10^{-15}$. For near-copies it took about ten sweeps in our runs and moved no correlation by
+more than $10^{-4}$.
+
+Whatever the reason, `projection_max_change` is the largest move of a latent correlation. Hold it
+against the estimation error of one pairwise solution, $(\pi/2)/\sqrt{N}$ for balanced,
+uncorrelated spins (*Limitations*). The projection never changes the means.
 
 ## Methods
 
-**The family.** For $\mu \in \mathbb R^d$ and a correlation matrix $R$ (symmetric, positive
-definite, unit diagonal) with Cholesky factor $L$, $LL^\top = R$, the dichotomized Gaussian is
-the law of $s = \operatorname{sign}(\mu + L\varepsilon)$, $\varepsilon \sim \mathcal N(0, I_d)$,
-with $\operatorname{sign}(0) = +1$. Its per-spin probabilities are $p_i = \Phi(\mu_i)$. For the
-pairwise probabilities, the symmetry $Z \mapsto -Z$ of a centered bivariate normal $(Z_i, Z_j)$
-with correlation $\rho$ turns the upper orthant into the lower one:
+`DichotomizedGaussian.fit` takes four steps. It smooths the counts of the sample into target
+probabilities and sets each latent mean from its target. It then solves each pair for its latent
+correlation, except the pairs of a single-sign column, and projects the matrix of solutions onto
+the nearest valid correlation matrix. This section defines the model and derives what each step
+solves.
+
+**Notation.** A row is $s \in \lbrace -1, +1 \rbrace^d$ with $d$ = `dim`, and the fitted sample has
+$N$ rows $s_\ell$. $\varphi$ and $\Phi$ are the standard normal density and distribution
+function. For standard normal $Z_1, Z_2$ with correlation $\rho$,
+$\Phi_2(a, b; \rho) = P(Z_1 \le a, Z_2 \le b)$ is the bivariate normal distribution function, and
+its density is
 
 $$
-p_{ij} = \Pr(Z_i \ge -\mu_i,\, Z_j \ge -\mu_j) = \Pr(Z_i \le \mu_i,\, Z_j \le \mu_j) = \Phi_2(\mu_i, \mu_j;\, \rho_{ij}) .
+\varphi_2(a, b; \rho) = \frac{1}{2\pi\sqrt{1 - \rho^2}}
+\exp\left(-\frac{a^2 - 2\rho a b + b^2}{2(1 - \rho^2)}\right).
 $$
 
-The spin correlation follows from the table:
-$\operatorname{corr}(s_i, s_j) = (p_{ij} - p_i p_j) / \sqrt{p_i (1 - p_i)\, p_j (1 - p_j)}$,
-the phi coefficient, which is invariant under the affine map between spins and $\{0, 1\}$
-indicators. At $\mu = 0$, $p_{ij} = 1/4 + \arcsin(\rho) / (2\pi)$, hence Sheppard's
-$\mathbb E[s_i s_j] = 4 p_{ij} - 1 = (2/\pi) \arcsin \rho$ and its inverse $\rho = \sin(\pi r / 2)$.
+### The model and its one- and two-spin laws
 
-**Plackett's identity.** The derivative of the bivariate normal distribution function with
-respect to the correlation is the bivariate normal density
-([Plackett, 1954](https://doi.org/10.1093/biomet/41.3-4.351)):
+**Definition.** The dichotomized Gaussian (Emrich and Piedmonte 1991; Macke et al. 2009) with
+latent means $\mu \in \mathbb R^d$ and latent correlation matrix $R$ is the law of
+$s_i = \operatorname{sign}(X_i)$ for $X \sim \mathcal N(\mu, R)$, with
+$\operatorname{sign}(0) = +1$. The unit diagonal of $R$ loses no generality, because rescaling
+$X_i$ does not change its sign. `sample` draws exactly this: a standard normal vector
+$\varepsilon$ in float64, then $X = \mu + L\varepsilon$ with the Cholesky factor $L L^\top = R$.
 
-$$
-\frac{\partial \Phi_2(h, k; \rho)}{\partial \rho} = \varphi_2(h, k; \rho) = \frac{1}{2\pi \sqrt{1 - \rho^2}} \exp\!\left(-\frac{h^2 - 2\rho h k + k^2}{2 (1 - \rho^2)}\right) .
-$$
-
-Integrating from $\rho = 0$, where $\Phi_2(h, k; 0) = \Phi(h)\Phi(k)$, and substituting
-$\rho = \sin\theta$ ([Drezner & Wesolowsky, 1990](https://doi.org/10.1080/00949659008811236);
-equation 3 of [Genz, 2004](https://doi.org/10.1023/B:STCO.0000035304.20635.31)) gives the form
-the module evaluates:
+Write $X = \mu + Z$ with $Z \sim \mathcal N(0, R)$ and $\rho_{ij} = R_{ij}$. Then
 
 $$
-\Phi_2(h, k; \rho) = \Phi(h)\Phi(k) + \frac{1}{2\pi} \int_0^{\arcsin \rho} \exp\!\left(-\frac{h^2 - 2 h k \sin\theta + k^2}{2 \cos^2\theta}\right) d\theta .
+P(s_i = +1) = P(Z_i \ge -\mu_i) = \Phi(\mu_i),
 $$
 
-The substitution removes the $1 / \sqrt{1 - \rho^2}$ factor and its singularity at
-$\rho = \pm 1$, leaving an integrand that is smooth on the whole interval of integration; the
-module writes its exponent as $((h - k \sin\theta)^2 / \cos^2\theta + k^2) / 2$, the same
-quantity. The integral is evaluated by a 96-node Gauss–Legendre rule mapped onto
-$[0, \arcsin\rho]$. The rule's error decays geometrically with the node count at a rate set by
-the largest ellipse, with foci at the interval's ends, on which the integrand is analytic
-([Trefethen, 2008](https://doi.org/10.1137/060659831)); the nearest singularity is at
-$\theta = \pm\pi/2$, so the ellipse shrinks as $\lvert \rho \rvert \to 1$. Against an independent
-oracle (Owen's $T$ function, a one-dimensional integral with an independent implementation in
-SciPy) the rule is accurate to better than $10^{-14}$ in absolute terms
-over the whole range $\lvert \rho \rvert \le 0.9999$ and all thresholds within $\pm 5$, and it
-loses accuracy quickly beyond — around $10^{-10}$ at $\lvert \rho \rvert = 0.99999$ and
-$10^{-7}$ at $0.999999$ — which is what the solve's cap at $0.9999$ protects. The closed forms
-$\Phi_2(0, 0; \rho) = 1/4 + \arcsin(\rho) / (2\pi)$ and $\Phi_2(h, k; 0) = \Phi(h)\Phi(k)$,
-the identity $\Phi_2(h, k; \rho) + \Phi_2(h, -k; -\rho) = \Phi(h)$, and Plackett's identity
-against a finite difference of the rule all hold to rounding. The result is finally clipped to
-the Fréchet–Hoeffding bounds
-$\max(0, \Phi(h) + \Phi(k) - 1) \le \Phi_2 \le \min(\Phi(h), \Phi(k))$.
-
-**The solve.** For each pair, $f(\rho) = \Phi_2(\mu_i, \mu_j; \rho) - p_{ij}$ is strictly
-increasing with derivative $\varphi_2 > 0$, so a bracket $[\ell, u]$ that contains the root is
-maintained by the sign of $f$ at each iterate: $f < 0$ raises $\ell$, $f > 0$ lowers $u$. The
-Newton step $\rho - f(\rho) / \varphi_2$ is taken when it is finite and lands strictly inside
-the bracket, the midpoint otherwise (where the density has vanished, in the far tails, the step
-is infinite or wild, and bisection takes over). The initial bracket is $[-0.9999, 0.9999]$; a
-target outside $[\Phi_2(\mu_i, \mu_j; -0.9999), \Phi_2(\mu_i, \mu_j; 0.9999)]$ is clamped to
-the nearer end, its solution is that cap itself (residual zero), and it is flagged when it lies
-outside by more than the probability tolerance — closer than that is rounding, not a boundary
-case. The starting point is $\rho_0 = \sin(\pi \hat\phi / 2)$ with $\hat\phi$ the smoothed table's phi
-coefficient, exact at zero means. Convergence is $\lvert f \rvert \le 10^{-12}$ or
-$u - \ell \le 10^{-10}$, within 100 rounds; a pair still active after the last round counts as
-non-converged unless its residual meets the tolerance, and `max_probability_residual` reports
-the residual actually achieved by every pair, including those stopped by bracket width. The
-tolerance is absolute in probability, so the error it allows in $\rho$ is about
-$10^{-12} / \varphi_2(\mu_i, \mu_j; \rho)$: below $10^{-8}$ for any table whose smallest
-smoothed cell is at least about $10^{-5}$ (the quarter pseudo-count at 25,000 rows), about
-$10^{-7}$ for a cell near $10^{-6}$ and about $10^{-6}$ for a cell near $10^{-7}$, where the
-density is nearly flat (measured on 20,000 random round trips); negligible against sampling
-error in every case.
-
-**Smoothing.** The Jeffreys prior for a binomial proportion is $\mathrm{Beta}(1/2, 1/2)$, whose
-posterior mean is $(n^{+} + 1/2) / (N + 1)$. Spreading the same total pseudo-mass over the
-$2 \times 2$ table, $1/4$ per cell, makes the smoothed joint table's margins equal these
-smoothed margins, so the marginal and joint equations are solved on one coherent probability
-table; a Dirichlet$(1/2, \ldots, 1/2)$ prior on the four cells would instead shift the margins to
-$(n^{+} + 1) / (N + 2)$.
-
-**The projection.** Higham's Algorithm 3.3 alternates between the projection $P_S$ onto
-$S_\delta = \{X : X \succeq \delta I\}$ — set every eigenvalue below $\delta = 10^{-4}$ to
-$\delta$ in the eigendecomposition — and the projection $P_U$ onto the unit-diagonal matrices
-(overwrite the diagonal), with Dykstra's correction $\Delta S_k$ so that the iteration converges
-to the nearest point of $S_\delta \cap U$ in the Frobenius norm rather than merely to some point
-of the intersection:
-
 $$
-R_k = Y_{k-1} - \Delta S_{k-1}, \qquad X_k = P_S(R_k), \qquad \Delta S_k = X_k - R_k, \qquad Y_k = P_U(X_k) .
+P(s_i = +1, s_j = +1) = P(-Z_i \le \mu_i, -Z_j \le \mu_j) = \Phi_2(\mu_i, \mu_j; \rho_{ij}),
 $$
 
-The stopping rule is Higham's: the largest of the three relative changes
-$\lVert X_k - X_{k-1} \rVert / \lVert X_k \rVert$, $\lVert Y_k - Y_{k-1} \rVert / \lVert Y_k \rVert$
-and $\lVert Y_k - X_k \rVert / \lVert Y_k \rVert$ below $10^{-8}$, or 2000 rounds (with a
-warning if the tolerance was not met). The returned matrix is $Y_k$ made feasible — its
-eigenvalues floored at $\delta$ and the result rescaled to a unit diagonal — so `corr` is
-positive definite with unit diagonal in every case; when the assembled matrix already has all
-eigenvalues at or above $\delta$, no projection runs. Each round costs one eigendecomposition,
-$O(d^3)$.
+because $(-Z_i, -Z_j)$ has the law of $(Z_i, Z_j)$. The other three cells of the pair's table
+follow from the two marginals, so the table has three free numbers and the pair law three
+parameters. In moments, $E[s_i] = 2\Phi(\mu_i) - 1$ and
 
-**Sampling.** With $L$ the Cholesky factor of `corr`, `sample` draws
-$\varepsilon \sim \mathcal N(0, I)$ in float64 and returns $\operatorname{sign}(\mu + L\varepsilon)$
-as float32; the eigenvalue floor is what guarantees the factorization exists.
+$$
+E[s_i s_j] = 4\Phi_2(\mu_i, \mu_j; \rho_{ij}) - 2\Phi(\mu_i) - 2\Phi(\mu_j) + 1 .
+$$
 
-**Consistency.** The smoothed frequencies converge to the population probabilities, and both
-$\Phi^{-1}$ and the tetrachoric inversion are continuous, so for data drawn from the family the
-estimate converges to the true $(\mu, R)$ and the projection eventually becomes the identity; on
-synthetic data with nonzero means the recovered $\mu$ and $R$ sit within their standard errors of
-the truth and the assembled matrix is already positive definite, so no projection runs. For data
-outside the family the fit is the member that reproduces the data's smoothed pairwise tables
-where a member exists and the nearest correlation matrix on the latent scale where none does.
+### The tetrachoric correlation exists and is unique
+
+**Plackett's identity.** $\partial \Phi_2(a, b; \rho) / \partial \rho = \varphi_2(a, b; \rho)$.
+
+*Proof.* The pair $(Z_1, Z_2)$ has the characteristic function
+$\exp(-(\xi^2 + 2\rho \xi \eta + \eta^2)/2)$, so its density is the Fourier integral
+
+$$
+\varphi_2(x, y; \rho) = \frac{1}{4\pi^2} \iint
+\exp\left(-i(\xi x + \eta y) - \frac{\xi^2 + 2\rho \xi \eta + \eta^2}{2}\right) d\xi d\eta .
+$$
+
+Differentiating once in $\rho$ multiplies the integrand by $-\xi\eta$, and so does
+differentiating once in $x$ and once in $y$. Hence
+$\partial \varphi_2 / \partial \rho = \partial^2 \varphi_2 / \partial x \partial y$, and
+integrating over $x \le a$, $y \le b$ gives the identity. $\blacksquare$
+
+The density is positive, so $\Phi_2(a, b; \rho)$ increases strictly in $\rho$. As $\rho$ runs
+over $(-1, 1)$ it sweeps the open interval between the *Fréchet-Hoeffding bounds*
+$\max(0, \Phi(a) + \Phi(b) - 1)$ and $\min(\Phi(a), \Phi(b))$, which bound the joint probability
+of any two events with these marginals. For marginals $p_i, p_j$ and any joint probability
+$p_{ij}$ strictly between the bounds, exactly one $\rho$ solves
+
+$$
+\Phi_2\left(\Phi^{-1}(p_i), \Phi^{-1}(p_j); \rho\right) = p_{ij} .
+$$
+
+**Definition.** That root is the *tetrachoric correlation* of the table (Pearson's term).
+
+**A single integral for $\Phi_2$.** At $\rho = 0$ the variables are independent. Integrating
+Plackett's identity from there over the correlation gives a single integral, which Genz (2004)
+reports from Drezner and Wesolowsky (1990). The substitution $\rho' = \sin\theta$ turns it into
+
+$$
+\Phi_2(a, b; \rho) = \Phi(a)\Phi(b) + \frac{1}{2\pi} \int_0^{\arcsin \rho}
+\exp\left(-\frac{a^2 - 2ab\sin\theta + b^2}{2\cos^2\theta}\right) d\theta .
+$$
+
+This is equation (3) of Genz (2004), who writes it for the upper-orthant probability
+$L(h, k, \rho) = P(Z_1 \gt h, Z_2 \gt k) = \Phi_2(-h, -k; \rho)$. The equation number was checked
+in the author's preprint.
+
+**Zero thresholds.** In the fit the arguments $a = \mu_i$ and $b = \mu_j$ are the latent means,
+also called *thresholds*. At $a = b = 0$ the integrand is one, so
+$\Phi_2(0, 0; \rho) = 1/4 + \arcsin(\rho) / (2\pi)$, and the moment formula above reduces to the
+link of Figure 1, $E[s_i s_j] = (2/\pi) \arcsin \rho_{ij}$. This is Sheppard's theorem.
+
+### The targets: smoothed tables
+
+Let $n_i$ count the rows with $s_i = +1$ and $n_{ij}$ the rows with $s_i = s_j = +1$. Both come
+from the column sums $c_i = \sum_\ell s_{\ell i}$ and the Gram matrix
+$G_{ij} = \sum_\ell s_{\ell i} s_{\ell j}$, which `fit` accumulates in one pass:
+$n_i = (N + c_i)/2$ and $n_{ij} = (N + c_i + c_j + G_{ij})/4$. The targets add a pseudo-count of
+$1/4$ to each of the four cells of every pair's table:
+
+$$
+p_i = \frac{n_i + 1/2}{N + 1}, \qquad p_{ij} = \frac{n_{ij} + 1/4}{N + 1} .
+$$
+
+The smoothing has three properties.
+
+1. *Each marginal gets the Jeffreys estimate.* $p_i$ is the posterior mean of a binomial frequency
+   under the Jeffreys prior $\mathrm{Beta}(1/2, 1/2)$.
+2. *Every table is proper and interior.* The four smoothed cells of a pair agree with the two
+   smoothed marginals, sum to one, and are each at least $1 / (4(N + 1))$. So $0 \lt p_i \lt 1$,
+   the latent mean $\mu_i = \Phi^{-1}(p_i)$ is finite, and $p_{ij}$ lies strictly between the
+   Fréchet-Hoeffding bounds: the tetrachoric correlation exists even for a table with empty
+   cells.
+3. *The moments shrink by one part in $N + 1$.* With the sample moments $\hat m_i = c_i / N$ and
+   $\hat q_{ij} = G_{ij} / N$, the targets satisfy $2p_i - 1 = \tfrac{N}{N+1} \hat m_i$ and
+   $4p_{ij} - 2p_i - 2p_j + 1 = \tfrac{N}{N+1} \hat q_{ij}$. The model is fitted to the first and
+   second sample moments, each multiplied by $N / (N + 1)$.
+
+`IndependentBernoulli` does not smooth: its `p` holds $n_i / N$.
+
+### Solving one pair
+
+For each pair, `fit` solves $F(\rho) = \Phi_2(\mu_i, \mu_j; \rho) - p_{ij} = 0$ by a safeguarded
+Newton iteration, 32,768 pairs at a time.
+
+- **Start.** $\rho_0 = \sin(\pi \hat r / 2)$, where
+  $\hat r = (p_{ij} - p_i p_j) / \sqrt{p_i (1 - p_i) p_j (1 - p_j)}$ is the Pearson correlation
+  of the two spins under the smoothed table (its *phi coefficient*). By Sheppard's theorem this
+  start is the exact root at zero thresholds.
+- **Bracket.** The root is sought in $[-0.9999, 0.9999]$. Each round evaluates $F$ at the current
+  $\rho$ and moves one end of the bracket there, according to the sign of $F$. This is valid
+  because $F$ increases.
+- **Step.** The Newton step $\rho - F(\rho) / \varphi_2(\mu_i, \mu_j; \rho)$ uses Plackett's
+  identity for the derivative. It is taken when it is finite and falls strictly inside the
+  bracket; otherwise the round bisects the bracket.
+- **Stop.** A pair stops when $\lvert F(\rho) \rvert \le 10^{-12}$, or when its bracket is at
+  most $10^{-10}$ wide. In the second case it takes the midpoint, where its gap can reach
+  $6 \times 10^{-10}$: half the width times the largest density at the cap, 11.3. A pair that
+  has done neither after 100 rounds counts in `nonconverged_pairs`.
+- **Cap.** When the probability at $\pm 0.9999$ still misses the target by more than $10^{-12}$,
+  the pair is not iterated on: it is stored at $\pm 0.9999$ and counts in `boundary_pairs`.
+- **Single-sign columns.** A pair that involves a column with a single sign is not solved, and
+  its latent correlation is set to zero. Its smoothed table does have a root, but the column
+  carries no information on the pair: the root would reflect the pseudo-counts alone.
+  `constant_columns` counts these columns.
+
+The constants have these roles. The tolerance $10^{-12}$ is a probability, far below the sampling
+error of any table cell. The bracket width $10^{-10}$ is a correlation, five orders of magnitude
+below the resolution $1/\sqrt{N}$ of a sample of fewer than $10^{10}$ rows. Bisection alone
+narrows the bracket to that width in 35 rounds, so the limit of 100 is a safety margin. In our
+scans of 800,000 pairs the slowest took 22 rounds, and typical fits took 5 to 10. The cap keeps
+the solve away from $\lvert \rho \rvert = 1$, where the density $\varphi_2$ is singular. It
+equals the correlation at which a pair on its own reaches the eigenvalue floor of the projection,
+$1 - 0.9999 = 10^{-4}$.
+
+### Evaluating $\Phi_2$
+
+Each evaluation of $F$ takes the single integral above with a 96-node Gauss-Legendre rule on
+$[0, \arcsin \rho]$, then clamps the result to the Fréchet-Hoeffding bounds, so that rounding
+cannot produce an impossible table. We measured the error against two independent oracles: Owen's
+T function (Owen 1956, in the form of Patefield and Tandy 2000), which the tests also use, and a
+30-digit integration of $\int_{-\infty}^{a} \varphi(x) \Phi((b - \rho x)/\sqrt{1 - \rho^2}) dx$.
+For thresholds within $\pm 4$ and correlations drawn uniformly up to the cap, the error stayed
+below $10^{-15}$; the tests bound it by $10^{-13}$. The hard case is a pair of nearly equal
+thresholds near $\rho = 1$, or nearly opposite ones near $\rho = -1$, where the integrand has a
+thin boundary layer. There the number of nodes and the cap decide the accuracy together:
+
+| Nodes | $\lvert \rho \rvert = 0.999$ | $0.9999$, the cap | $0.99999$ | $0.999999$ |
+|---|---|---|---|---|
+| 64 | below $10^{-15}$ | $6 \times 10^{-11}$ | $6 \times 10^{-8}$ | $2 \times 10^{-6}$ |
+| 96, as used | below $10^{-15}$ | $9 \times 10^{-15}$ | $4 \times 10^{-10}$ | $1 \times 10^{-7}$ |
+| 128 | below $10^{-15}$ | $3 \times 10^{-15}$ | $3 \times 10^{-12}$ | $6 \times 10^{-9}$ |
+
+Each entry is the largest error over 400,000 threshold pairs within $\pm 5$, half of them nearly
+equal or nearly opposite. The 96 nodes are what keeps the quadrature below the solver's tolerance
+up to the cap; neither constant can be loosened alone.
+
+### From pairwise solutions to a correlation matrix
+
+Let $\tilde R$ be the symmetric, unit-diagonal matrix of pairwise solutions. `fit` stores the
+solution of the nearest-correlation-matrix problem with the eigenvalue floor $\delta = 10^{-4}$:
+
+$$
+\min_R \lVert R - \tilde R \rVert_F \quad \text{subject to} \quad
+R = R^\top, \quad R_{ii} = 1, \quad \lambda_{\min}(R) \ge \delta .
+$$
+
+The feasible set is the intersection of two closed convex sets: the symmetric matrices whose
+eigenvalues are at least $\delta$, and those with a unit diagonal. Each has an explicit
+projection. $P_S$ replaces every eigenvalue below $\delta$ by $\delta$; $P_U$ resets the diagonal
+to one. The code runs Algorithm 3.3 of Higham (2002), alternating projections with Dykstra's
+correction, with the eigenvalue floor in place of the positive semidefinite cone. From
+$Y_0 = W_0 = \tilde R$ and $D_0 = 0$, sweep $t$ computes
+
+$$
+A_t = Y_{t-1} - D_{t-1}, \qquad W_t = P_S(A_t), \qquad
+D_t = W_t - A_t, \qquad Y_t = P_U(W_t) .
+$$
+
+The correction $D$ makes the sweeps converge to the nearest point of the intersection, where
+plain alternation would stop at some point of it. The loop ends when the largest of the relative
+changes $\lVert W_t - W_{t-1} \rVert_F / \lVert W_t \rVert_F$,
+$\lVert Y_t - Y_{t-1} \rVert_F / \lVert Y_t \rVert_F$ and
+$\lVert Y_t - W_t \rVert_F / \lVert Y_t \rVert_F$ is at most $10^{-8}$, or after 2,000 sweeps,
+with a warning. The last $Y_t$ is passed once more through $P_S$ and rescaled to a unit diagonal.
+The stored matrix is therefore always symmetric, with an exact unit diagonal, and positive
+definite, so that `sample` can take its Cholesky factor. After convergence its smallest
+eigenvalue is $\delta$ up to the stopping tolerance.
+
+Three properties follow.
+
+1. *A valid matrix is left alone.* If $\lambda_{\min}(\tilde R) \ge \delta$, no sweep runs and
+   `corr` equals $\tilde R$ exactly.
+2. *The projection does not move away from any valid matrix.* For every correlation matrix $C$
+   with $\lambda_{\min}(C) \ge \delta$, the solution $R$ satisfies
+   $\lVert R - C \rVert_F \le \lVert \tilde R - C \rVert_F$, as for any projection onto a convex
+   set. If the data are a dichotomized Gaussian whose latent matrix has no eigenvalue below
+   $\delta$, that matrix is such a $C$: the projection cannot move the estimate away from it.
+3. *The means survive, the tables do not.* The diagonal stays one, so
+   $P(s_i = +1) = \Phi(\mu_i) = p_i$ after the projection. A pair whose latent correlation moved
+   by $\Delta\rho$ has its joint probability moved by about
+   $\varphi_2(\mu_i, \mu_j; \rho_{ij}) \Delta\rho$.
+
+### What the fit matches
+
+| Quantity of the fitted model | Equals | Exceptions |
+|---|---|---|
+| $P(s_i = +1) = \Phi(\mu_i)$ | the smoothed marginal $p_i$, to rounding | none: it holds for single-sign columns and after a projection |
+| $P(s_i = +1, s_j = +1) = \Phi_2(\mu_i, \mu_j; R_{ij})$ | the smoothed cell $p_{ij}$, to the solver's stopping rule | the cases that the clean-fit rule of *Diagnostics* excludes: pairs at the cap, pairs with a single-sign column, unconverged pairs, and every pair once the projection has run |
+| Moments of order three and above | whatever $\mu$ and $R$ imply | they are not fitted |
+
+"Equals" is a statement about the model's law. A finite draw from it carries its own sampling
+noise.
+
+### Beyond order two
+
+**Every order is determined.** The probability of a row $s$ is the probability that $X$ falls in
+the orthant that $s$ names, the region where every coordinate has the sign that $s$ gives it. It
+is a function of $\mu$ and $R$ alone. The family has $d + d(d - 1)/2$ parameters, and orders one
+and two use them all.
+
+**Zero means.** If $\mu = 0$, then $X$ and $-X$ have the same law, and so do $s$ and $-s$: every
+moment of odd order vanishes. For a set $I$ of even size $k$ and weak correlations,
+
+$$
+E\left[\prod_{i \in I} s_i\right] \approx \left(\frac{2}{\pi}\right)^{k/2}
+\sum_{\text{pairings of } I} \prod_{\text{pairs } \lbrace i, j \rbrace} \rho_{ij} .
+$$
+
+The sum runs over the $(k - 1)!!$ ways to split $I$ into pairs. It arises as follows. Expand the
+sign function in Hermite polynomials: its first coefficient is $E\lvert Z \rvert = \sqrt{2/\pi}$,
+and the lowest power of the correlations in the product comes from that term in every factor.
+What remains is the mean of a product of $k$ jointly normal variables, which is the sum over
+pairings of the products of their correlations. The pattern is that of a normal vector: a moment
+of order $k$ is built from pair correlations. The first correction lowers the moment by the
+relative amount $k(k - 2)\rho / 6$ for equal positive correlations $\rho$, which we confirmed
+against an exact integral at $k = 4, 6, 8$. The formula therefore describes weakly correlated
+spins, and low orders best.
+
+**The spin-space match loses a factor per order.** It uses the spin correlations
+$r_{ij} \approx (2/\pi) \rho_{ij}$ as latent correlations. Each pairing then shrinks by
+$(2/\pi)^{k/2}$, so its order-$k$ moments are about $\gamma_k = (2/\pi)^{k/2}$ times those of the
+data. The order-$k$ score is the mean squared difference of the order-$k$ moments, and the data's
+weight is their mean square. A model whose moments are $\gamma$ times the data's therefore
+captures $1 - (1 - \gamma)^2$: 0.868, 0.646 and 0.449 at $k = 2, 4, 6$, the dotted line of
+Figure 2. Stronger correlations lose less: at equal latent correlations of 0.2 the order-4 factor
+is 0.44, not 0.41. This is why the measured point at order 4 sits above the line.
+
+**Nonzero means.** Moments of odd order are then present too, again as functions of $\mu$ and
+$R$ alone.
 
 ## Limitations
 
-- **A pairwise family.** The dichotomized Gaussian has exactly $dim + dim(dim-1)/2$ parameters; its
-  parities at orders $3$ and above are consequences of the fit, never targets. It is a baseline
-  for "how much is pairwise", not a model of higher-order structure, and it is not the
-  maximum-entropy (Ising) distribution with the same moments.
-- **Infeasible pairwise structure is projected, not matched.** When the assembled tetrachoric
-  matrix is not positive semidefinite, the projected fit no longer reproduces the pairwise
-  correlations it moved, and no warning fires for a converged projection however large the
-  change: read `projection_max_change` after every fit and compare it with the sampling
-  resolution $1/\sqrt{N}$.
-- **Size.** The fit stores the $dim \times dim$ float64 correlation matrix, works through the
-  $dim(dim-1)/2$ pairs in chunks, and every projection round is an $O(d^3)$ eigendecomposition for up to 2000
-  rounds — fits are practical for hundreds to a few thousand spins, and a projection at ten
-  thousand spins is not.
-- **The correlation cap.** Latent correlations are capped at $\lvert \rho \rvert \le 0.9999$,
-  which at zero means is a spin correlation of $(2/\pi) \arcsin 0.9999 \approx 0.991$; a pair
-  that is more strongly correlated than that in the smoothed table (fewer than about
-  $0.0045 N$ discordant rows) is capped and counted in `boundary_pairs`. The quadrature's
-  accuracy is a statement about this range only.
-- **Precision of the solve.** The stopping rule is absolute in probability ($10^{-12}$), so a
-  pair whose smoothed table has a cell near $10^{-7}$ is resolved in $\rho$ only to about
-  $10^{-6}$, far below sampling error, but not the $10^{-10}$ the bracket rule suggests.
-- **An empty cell is read as the prior.** A pair whose $2 \times 2$ table has an empty cell —
-  two rare signs that never coincide, or two strongly dependent spins with opposite margins —
-  says only that the cell is rare; the quarter pseudo-count then fixes its probability at
-  $1 / (4(N + 1))$, and the exact inversion reports the correlation that cell implies. Two spins
-  with latent means $\mu = \pm 1.8$ (probabilities of $+1$ of $0.96$ and $0.04$) and a true
-  latent correlation of $0.95$ fit as about $0.5$ from twenty
-  thousand rows and about $0.7$ from two million, with a residual within tolerance and no
-  warning: the
-  estimate is consistent but converges only as the pseudo-count does. Read such pairs as weakly
-  identified; the fit does not flag them.
-- **Degenerate spins.** A spin with one sign throughout `x` gets a finite smoothed mean and zero
-  latent correlations, with a warning; a sample with very few rows is dominated by the
-  smoothing.
-- **`IndependentBernoulli` does not smooth.** A spin constant in `x` is constant in every draw.
-- **Independent rows.** The counts are treated as those of independent draws. Correlated rows
-  (the reads of one QPU submission, a Markov chain's consecutive states) do not bias the
-  moments but make the fit's effective sample size smaller than $N$; the sampling-resolution
-  readings above are then optimistic.
-- **Reproducibility.** A draw is reproducible through its `generator`, a fit through
-  `state_dict`; the module seeds nothing itself.
+- **A margin over the dichotomized Gaussian is not a pure measure of higher-order learning.** The
+  model is one distribution with the fitted means and pairwise tables, chosen because it is cheap
+  to fit and to sample. It is not the maximum-entropy distribution with those moments. That one
+  is the exponential family with one parameter per spin and one per pair, known as the Ising
+  model or as a Boltzmann machine without hidden units. The two can differ at the higher orders,
+  in either direction. On the law of the example data they barely do: the maximum-entropy
+  model captures 0.80 of order 3 and 0.86 of order 4, the dichotomized Gaussian 0.80 and 0.84.
+- **The baselines give samples, not probabilities.** No method returns the probability of a row,
+  so a baseline can be scored only through its draws.
+- **The pairwise match holds only in a clean fit, and an unclean fit can be silent.** The targets
+  are the smoothed tables. The match is lost at the cap, at unsolved pairs, at single-sign
+  columns and whenever the projection runs. A projection that converges raises no warning, so
+  read `fit_info` after every fit and apply the clean-fit rule of *Diagnostics*.
+- **Wide data trigger the projection.** Sampling noise alone makes the matrix of pairwise
+  solutions indefinite once `dim` is not small against `N`. For independent balanced spins the
+  onset is near `dim = 0.16 N`. There the smallest eigenvalue of the sample correlation matrix
+  is close to $(1 - \sqrt{d/N})^2$, and the inverse link $\sin(\pi r / 2)$, of slope $\pi/2$ at
+  zero, stretches its distance from one by $\pi/2$. Our fits agreed: at `N = 4000` the projection
+  never ran at 620 spins and always at 660. Correlated spins reach the onset sooner, and how much
+  sooner depends on the data. In one synthetic family, three latent factors with unequal means,
+  the projection never ran at `dim = N/82` and always from `dim = N/47` on. A dataset of 784
+  spins and 60,000 rows, at `dim = N/77`, is near that onset. The largest move of a latent
+  correlation stayed below 0.03 at the onset. It ranged from 0.01 to 0.2 for `N` between four
+  and ten times `dim`, and reached 0.3 to 0.4 once `N` fell below `dim`.
+- **Nearly identical or opposite spins are decorrelated slightly.** The cap admits a spin
+  correlation of at most 0.991 at balanced means. Two balanced spins that disagree in fewer than
+  0.45% of rows are stored at the cap, as are identical balanced columns from 112 rows on. The
+  model's copies of them then disagree in 0.45% of rows. A spin that implies another one is
+  solved normally when their frequencies are far apart, as 20% and 60% were in our check.
+- **A column with a single sign becomes an independent spin.** `DichotomizedGaussian` draws its
+  missing sign with probability $1/(2(N + 1))$ and counts the column in `constant_columns`;
+  `IndependentBernoulli` keeps the column constant.
+- **Rare spins have noisy latent correlations.** For uncorrelated spins the delta method gives a
+  pairwise solution the standard error
+  $\sqrt{p_i (1 - p_i) p_j (1 - p_j)} / (\varphi(\mu_i) \varphi(\mu_j) \sqrt{N})$. That is
+  $(\pi/2)/\sqrt{N} \approx 1.6/\sqrt{N}$ for balanced spins, and $2.9/\sqrt{N}$, $4.5/\sqrt{N}$
+  and $8.4/\sqrt{N}$ when both spins are $+1$ in 10%, 5% and 2% of rows. A simulation at
+  $N = 4096$ agreed within 4%.
+- **Cost grows with the square and the cube of `dim`.** The statistics take one pass of
+  $O(N d^2)$ operations, the solve handles $d(d - 1)/2$ pairs in 5 to 10 rounds of quadrature,
+  and every projection sweep is an eigendecomposition of $O(d^3)$. Our timings come from
+  synthetic correlated spins with unequal means at 16,384 rows, where the projection ran for
+  about 20 to 60 sweeps. On four threads of a server CPU, a fit took 4 to 7 s at 1,000 spins and
+  about 40 s at 2,000 spins. On one NVIDIA L4 GPU it took 2 to 4 s and 8 to 16 s. The projection
+  held about ten `(dim, dim)` float64 matrices at its peak, measured at 2,000 and 3,000 spins; at
+  10,000 spins that count gives 7.5 GiB. The pair solve held about 0.15 GiB, whatever `N` and
+  `dim`, plus three such matrices. `sample(n)` holds two `(n, dim)` float64 tensors while it
+  draws: draw in batches when `n * dim` is large.
 
 ## References
 
-- Cox, D. R., & Wermuth, N. (2002). On some models for multivariate binary variables parallel in
-  complexity with the multivariate Gaussian distribution. *Biometrika*, 89(2), 462–469.
-  <https://doi.org/10.1093/biomet/89.2.462>
-- Drezner, Z., & Wesolowsky, G. O. (1990). On the computation of the bivariate normal integral.
-  *Journal of Statistical Computation and Simulation*, 35(1–2), 101–107.
-  <https://doi.org/10.1080/00949659008811236>
-- Emrich, L. J., & Piedmonte, M. R. (1991). A method for generating high-dimensional
-  multivariate binary variates. *The American Statistician*, 45(4), 302–304.
-  <https://doi.org/10.1080/00031305.1991.10475828>
-- Fréchet, M. (1951). Sur les tableaux de corrélation dont les marges sont données. *Annales de
-  l'Université de Lyon, Section A*, 14, 53–77. (The bounds are also Hoeffding's, 1940.)
+- Drezner, Z., and Wesolowsky, G. O. (1990). On the computation of the bivariate normal
+  integral. *Journal of Statistical Computation and Simulation* 35(1-2):101-107.
+  DOI [10.1080/00949659008811236](https://doi.org/10.1080/00949659008811236).
+  A single integral over the correlation for the bivariate normal distribution function, known
+  here through the account of Genz (2004).
+- Emrich, L. J., and Piedmonte, M. R. (1991). A Method for Generating High-Dimensional
+  Multivariate Binary Variates. *The American Statistician* 45(4):302-304.
+  DOI [10.1080/00031305.1991.10475828](https://doi.org/10.1080/00031305.1991.10475828).
+  Cited for the dichotomized Gaussian by the package's docstring and by Macke et al. (2009).
 - Genz, A. (2004). Numerical computation of rectangular bivariate and trivariate normal and t
-  probabilities. *Statistics and Computing*, 14, 251–260.
-  <https://doi.org/10.1023/B:STCO.0000035304.20635.31>
-- Higham, N. J. (2002). Computing the nearest correlation matrix — a problem from finance. *IMA
-  Journal of Numerical Analysis*, 22(3), 329–343. <https://doi.org/10.1093/imanum/22.3.329>
-- Jeffreys, H. (1946). An invariant form for the prior probability in estimation problems.
-  *Proceedings of the Royal Society A*, 186, 453–461. <https://doi.org/10.1098/rspa.1946.0056>
-- Macke, J. H., Berens, P., Ecker, A. S., Tolias, A. S., & Bethge, M. (2009). Generating spike
-  trains with specified correlation coefficients. *Neural Computation*, 21(2), 397–423.
-  <https://doi.org/10.1162/neco.2008.02-08-713>
-- Olsson, U. (1979). Maximum likelihood estimation of the polychoric correlation coefficient.
-  *Psychometrika*, 44, 443–460. <https://doi.org/10.1007/BF02296207>
-- Owen, D. B. (1956). Tables for computing bivariate normal probabilities. *Annals of
-  Mathematical Statistics*, 27(4), 1075–1090. <https://doi.org/10.1214/aoms/1177728074>
-- Pearson, K. (1900). Mathematical contributions to the theory of evolution. VII. On the
-  correlation of characters not quantitatively measurable. *Philosophical Transactions of the
-  Royal Society A*, 195, 1–47. <https://doi.org/10.1098/rsta.1900.0022>
-- Plackett, R. L. (1954). A reduction formula for normal multivariate integrals. *Biometrika*,
-  41(3–4), 351–360. <https://doi.org/10.1093/biomet/41.3-4.351>
-- Sheppard, W. F. (1899). On the application of the theory of error to cases of normal
-  distribution and normal correlation. *Philosophical Transactions of the Royal Society A*, 192,
-  101–167. <https://doi.org/10.1098/rsta.1899.0003>
-- Trefethen, L. N. (2008). Is Gauss quadrature better than Clenshaw–Curtis? *SIAM Review*, 50(1),
-  67–87. <https://doi.org/10.1137/060659831>
+  probabilities. *Statistics and Computing* 14(3):251-260.
+  DOI [10.1023/B:STCO.0000035304.20635.31](https://doi.org/10.1023/B:STCO.0000035304.20635.31).
+  Equation (3), checked in the author's preprint, is the single integral in the angle, written
+  for the upper-orthant probability.
+- Higham, N. J. (2002). Computing the nearest correlation matrix—a problem from finance.
+  *IMA Journal of Numerical Analysis* 22(3):329-343.
+  DOI [10.1093/imanum/22.3.329](https://doi.org/10.1093/imanum/22.3.329).
+  Algorithm 3.3 is the alternating projection with Dykstra's correction that `fit` runs.
+  Section 2 gives, after Theorem 2.5, the three-by-three example that the tests reproduce
+  (checked in the author's eprint).
+- Macke, J. H., Berens, P., Ecker, A. S., Tolias, A. S., and Bethge, M. (2009). Generating
+  Spike Trains with Specified Correlation Coefficients. *Neural Computation* 21(2):397-423.
+  DOI [10.1162/neco.2008.02-08-713](https://doi.org/10.1162/neco.2008.02-08-713).
+  Models binary population patterns with the dichotomized Gaussian, under that name (p. 398).
+- Owen, D. B. (1956). Tables for Computing Bivariate Normal Probabilities. *The Annals of
+  Mathematical Statistics* 27(4):1075-1090.
+  DOI [10.1214/aoms/1177728074](https://doi.org/10.1214/aoms/1177728074).
+  The T function behind the tests' oracle.
+- Patefield, M., and Tandy, D. (2000). Fast and Accurate Calculation of Owen's T Function.
+  *Journal of Statistical Software* 5(5):1-25.
+  DOI [10.18637/jss.v005.i05](https://doi.org/10.18637/jss.v005.i05).
+  The form of Owen's formula that the tests use.
 
-The kernel scores that read these baselines against a candidate are
-[`dwave.plugins.torch.evaluation`](evaluation.md).
+## Code and tests
 
-## Files
+`dwave/plugins/torch/models/baselines.py` holds the module: the three classes, `Baseline`,
+`BASELINES`, and the private bivariate-normal solver and projection behind `fit`.
+`examples/baselines.py` is the runnable example: `python examples/baselines.py --outdir docs/media`
+prints the captured fractions quoted above and writes the two figures of this page, and the
+figure of the quick start beside them.
+`tests/test_baselines.py` holds the tests; run them from the repository root with
+`python -m unittest tests.test_baselines`. The table lists the claims of this page that they pin.
+`tests/test_documentation.py` executes every `python` block of this page, in order. The other
+measurements quoted here ("we measured", "in our runs") come from one-off checks made while this
+page was written.
 
-- `dwave/plugins/torch/models/baselines.py`: `UniformBernoulli`, `IndependentBernoulli`,
-  `DichotomizedGaussian`, the `Baseline` protocol and the `BASELINES` registry; the private
-  bivariate-normal evaluator and the nearest-correlation projection live beside them.
-- `examples/baselines.py`: `python examples/baselines.py [--outdir docs/media]`, the synthetic
-  fit-and-score table and the two figures of this document.
-- `docs/media/link_function.png` and `docs/media/captured_by_order.png`: the figures, regenerated
-  by the example.
-- `tests/test_baselines.py`: the module's unit tests.
+| Claim | Tests |
+|---|---|
+| Quadrature against Owen's T function, to $10^{-13}$, and to $10^{-12}$ at the cap | `TestBivariateNormalCdf.test_matches_owens_t_on_a_random_scan`, `test_matches_owens_t_on_nearly_equal_and_opposite_thresholds_at_the_cap` |
+| Plackett's identity | `TestBivariateNormalCdf.test_pdf_is_the_correlation_derivative_of_the_cdf` |
+| The solve returns its target to $10^{-12}$ and flags only unreachable targets | `TestBivariateNormalInvert` |
+| Smoothed means, and the closed form $\sin(\tfrac{\pi}{2} \tfrac{N}{N+1} r)$ on balanced columns | `TestDichotomizedGaussian.test_estimate_means_are_jeffreys_smoothed_probit_frequencies`, `test_estimate_on_balanced_columns_is_the_sine_closed_form` |
+| Higham's three-by-three example (Higham 2002, Section 2, after Theorem 2.5), and the two-plus states that force the projection | `TestNearestCorrelation.test_higham_2002_example`, `TestDichotomizedGaussian.test_symmetric_two_plus_states_force_the_projection` |
+| Single-sign columns warn, decouple and are counted; the warnings point at the line that called `fit` | `TestDichotomizedGaussian.test_degenerate_column_warns_and_decouples`, `test_boundary_warning_is_attributed_to_the_caller` |
+| `fit_info` holds the seven keys of *Diagnostics* | `TestDichotomizedGaussian.test_fit_stores_a_projected_correlation_matrix_and_diagnostics` |
+| A known dichotomized Gaussian is recovered, and draws reproduce the fitted moments | `TestDichotomizedGaussian.test_recovers_a_known_dichotomized_gaussian`, `test_samples_reproduce_the_fitted_moments` |
+| The factor is kept between draws; a loaded state samples without refitting | `TestDichotomizedGaussian.test_cholesky_factor_is_kept_until_the_correlations_change`, `test_state_dict_round_trip_samples_without_refitting` |
+| The registry and the shared interface | `TestRegistry` |
