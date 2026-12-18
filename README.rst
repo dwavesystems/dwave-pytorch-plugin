@@ -44,15 +44,18 @@ With the package you can:
   graph);
 * **draw samples** on a CPU or GPU, or from a QPU or any other sampler with the ``dimod``
   interface (``BlockSampler``, ``ParallelTemperingSampler``, ``DimodSampler``);
-* **fit the model to data**, with a sampler in the loop (``quasi_objective``) or without one
-  (maximum pseudolikelihood, the Bethe inverse);
-* **measure what you have**: the model's normalizing constant and log likelihood
-  (``annealed_importance_sampling``), and how far samples are from held-out data (``Evaluator``).
-  Three simple baseline models give such a distance its context: fair coins, independent spins
-  and a dichotomized Gaussian (``BASELINES``);
-* **build the model into a network**: gradients of statistics of samples with respect to the
-  model's parameters (``expectation``, the ``Ising`` layer), and the functions that make a
-  Boltzmann machine the prior of a discrete autoencoder (``gumbel_spins``,
+* **fit the model to data**, with a sampler in the loop (``quasi_objective``) or without one:
+  by maximum pseudolikelihood (``fit_pseudolikelihood``) or by the Bethe inverse, a closed-form
+  estimate from the means and covariances of the data (``fit_bethe``);
+* **measure what you have**: the model's normalizing constant, called its partition function,
+  and its log likelihood (``annealed_importance_sampling``), and how far samples are from
+  held-out data (``Evaluator``). Three simple baseline models give such a distance its context:
+  fair coins, independent spins, and a dichotomized Gaussian, the signs of a correlated
+  Gaussian vector (``BASELINES``);
+* **build the model into a network**: gradients that pass from a statistic of samples back to
+  the parameters that produced the samples (``expectation``, and the ``Ising`` layer, a
+  Boltzmann machine whose parameters a network produces), and the functions that make a
+  Boltzmann machine the prior of a discrete variational autoencoder (``gumbel_spins``,
   ``pseudo_kl_divergence_loss``).
 
 .. end_pytorch_plugin_about
@@ -76,7 +79,8 @@ computers. Some uses need more:
   section `License`_ carries a notice on this use.
 * **The example scripts** are in the repository, not in the installed package. Some of them use
   ``dwave-samplers`` (classical ``dimod`` samplers) or ``dwave-graphs`` (the graphs of D-Wave's
-  QPUs), and every figure needs ``matplotlib``.
+  QPUs), which ``dwave-system`` installs from version 1.37 at the latest, and every figure needs
+  ``matplotlib``.
 
 To install from source, clone the repository and run the following in it. The file
 ``requirements.txt`` pins the versions that the continuous-integration tests use, PyTorch's
@@ -93,8 +97,13 @@ The example fits a Boltzmann machine on a 4-by-4 grid to data and then draws new
 The data come from a second model with known parameters, the *teacher*, so that the result can be
 checked. Two conventions are enough to read it. Data and samples are floating-point tensors whose
 entries are exactly ``-1.0`` or ``+1.0``, with one column per node, in the order in which the
-nodes were given. The parameters are called *biases*, as in ``dimod``: a *linear bias* per node
-and a *quadratic bias* per edge, which machine-learning texts call the bias and the weight.
+nodes were given. The models, samplers, fits, layers and evaluation check what they are handed:
+anything else, such as bits ``0`` and ``1``, raises an error that says so. The parameters are
+called *biases*, as in ``dimod``: a *linear bias* ``h`` per node and a *quadratic bias* ``J`` per
+edge, which machine-learning texts call the bias and the weight. The energy of spins ``s`` is the
+sum of ``h_i * s_i`` over the nodes plus the sum of ``J_ij * s_i * s_j`` over the edges, and a
+configuration has a probability proportional to ``exp(-energy)``. So a negative quadratic bias
+makes two spins agree.
 
 .. code-block:: python
 
@@ -107,55 +116,54 @@ and a *quadratic bias* per edge, which machine-learning texts call the bias and 
     graph = nx.grid_2d_graph(4, 4)  # 16 nodes and 24 edges; a node can be any hashable label
 
     # Stand-in for your data: 4000 samples of a teacher model with random biases. Each row is the
-    # state of one Markov chain after 100 rounds of updates, called sweeps. The schedule lists
-    # the inverse temperature of every sweep: 1.0 samples the model itself, and other values a
-    # sharpened or flattened copy of its distribution
+    # state of one Markov chain after 100 rounds of updates, called sweeps
     teacher = GraphRestrictedBoltzmannMachine(
         graph.nodes, graph.edges, linear=0.3 * torch.randn(16), quadratic=0.5 * torch.randn(24)
     )
-    data = BlockSampler(teacher, num_chains=4000, schedule=[1.0] * 100, seed=0).sample()
+    data = BlockSampler(teacher, num_chains=4000, seed=0).sample(sweeps=100)
     data.shape, data.dtype  # (4000, 16), torch.float32
 
     # Training: 500 steps on batches of 500 rows, with 500 Markov chains that are kept between
-    # the steps (three independent choices). Without a schedule, a call of sampler.sample()
-    # advances the chains by one sweep; it returns their states
+    # the steps (three independent choices). A call of sampler.sample() advances the chains by
+    # one sweep and returns their states
     model = GraphRestrictedBoltzmannMachine(graph.nodes, graph.edges)
     sampler = BlockSampler(model, num_chains=500, seed=1)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
     for step in range(500):
         batch = data[torch.randint(len(data), (500,))]
         optimizer.zero_grad()
-        model.quasi_objective(batch, sampler.sample()).backward()
+        model.quasi_objective(data=batch, samples=sampler.sample()).backward()
         optimizer.step()
 
-    # Check 1: new samples of the fitted model, drawn like the data, have the data's statistics:
+    # Check 1: new samples of the fitted model, drawn like the data, have the data's moments:
     # the mean of every spin (16 numbers) and the mean product of the two spins of every edge (24)
-    samples = BlockSampler(model, num_chains=4000, schedule=[1.0] * 100, seed=2).sample()
-    of_data = torch.cat(model.sufficient_statistics(data))  # shape (40,)
-    of_model = torch.cat(model.sufficient_statistics(samples))
+    samples = BlockSampler(model, num_chains=4000, seed=2).sample(sweeps=100)
+    of_data = model.moments(data)  # shape (40,): 16 mean spins, then 24 mean edge products
+    of_model = model.moments(samples)
     gap = (of_data - of_model).abs().max().item()
     # Check 2: the fitted biases are the teacher's, which lie between -0.85 and 0.93
     fitted = torch.cat([model.linear, model.quadratic])  # shape (40,)
     error = (fitted - torch.cat([teacher.linear, teacher.quadratic])).abs().max().item()
-    print(f"largest gap of a statistic {gap:.2f}, largest error of a bias {error:.2f}")
-    # largest gap of a statistic 0.04, largest error of a bias 0.06
+    print(f"largest gap of a moment {gap:.2f}, largest error of a bias {error:.2f}")
+    # largest gap of a moment 0.04, largest error of a bias 0.06
 
 The method ``quasi_objective`` turns data and samples into a scalar whose gradient estimates the
 gradient of the negative log likelihood. Its value is not a likelihood; the `Samplers`_ guide
-shows how to estimate one. The example therefore checks statistics instead:
+shows how to estimate one. The example therefore checks the result in two other ways:
 
 * Check 1 needs no teacher. It shows that training has converged: the model reproduces the
-  statistics it was fitted to. A gap of 0.04 is what sampling noise gives to the largest of 40
-  gaps, since one mean over 4000 rows has a standard error of up to 0.016. The check does not
-  show that the model describes your data well. For that, score samples against held-out data,
-  as the `Evaluation`_ guide shows.
+  moments it was fitted to. A gap of 0.04 is within sampling noise. Each gap is the difference
+  of two means over 4000 rows, which has a standard error of up to 0.022, and the largest of 40
+  such gaps is typically 2.4 standard errors, about 0.05. The check does not show that the model
+  describes your data well. For that, score samples against held-out data, as the `Evaluation`_
+  guide shows.
 * Check 2 is possible only because the data come from a known model. The largest error, 0.06,
   is small beside the range of the teacher's biases.
 
 The comments give the values of one run on a CPU; another version of PyTorch can change the last
 digit. The `Models`_ guide explains each line and shows both checks as a figure. To put a QPU
-into this loop, define the model on the QPU's graph and replace the sampler, as the `Samplers`_
-guide shows.
+into this loop, define the model on the QPU's graph, or embed it there so that each node becomes
+a chain of qubits, and replace the sampler, as the `Samplers`_ guide shows.
 
 Guides
 ======
@@ -178,23 +186,32 @@ produces.
         Hidden units. Fitting without a sampler, by maximum pseudolikelihood or the Bethe
         inverse. The three baseline models.
     * - `Samplers`_
-      - ``samplers``, ``utils``
+      - ``samplers``
       - Block-Gibbs sampling on a CPU or GPU. Parallel tempering for distributions with several
-        modes. The normalizing constant, called the partition function, and the log likelihood,
-        by annealed importance sampling. A QPU, or any ``dimod`` sampler, in the same training
-        loop, and how to measure and correct the inverse temperature at which it samples.
+        modes. How to check a run: two groups of Markov chains started far apart, and standard
+        errors over the chains. The partition function and the log likelihood, by annealed
+        importance sampling. A QPU, or any ``dimod`` sampler, in the same training loop, and
+        how to measure and correct the inverse temperature at which it samples. A model whose
+        graph the QPU lacks, embedded so that each node becomes a chain of qubits.
     * - `Layers and losses`_
       - ``nn``
       - Gradients of statistics of samples. The ``Ising`` layer, a Boltzmann machine whose
         biases a network produces. Training against data with the maximum mean discrepancy, a
-        distance between two sets of samples. A discrete autoencoder with a Boltzmann machine
-        as its prior.
+        distance between two sets of samples. A discrete variational autoencoder with a
+        Boltzmann machine as its prior.
     * - `Evaluation`_
       - ``evaluation``, ``kernels``
       - Scoring the samples of any generative model against held-out data by the maximum mean
-        discrepancy, with standard errors. Comparing two models. Reading a result one
-        interaction order at a time: means, pairs, triples and so on. Baselines as the context
-        of a score.
+        discrepancy, with standard errors. The share of the data's structure that a model
+        captures. Comparing two models. Reading a result one interaction order at a time:
+        means, pairs, triples and so on. Baselines as the context of a score.
+
+Two more modules serve all four guides. ``spins`` holds the checks that the models, samplers,
+fits, layers and evaluation apply to the spins they are given. ``functional`` holds the
+mathematics on plain tensors, such as the energy and one sweep of block-Gibbs sampling. Its
+functions are the one exception to the checks: they check nothing. The samplers and fits call
+them in their loops, on tensors they have checked once, and you call them when you build a
+sampler or an estimator of your own.
 
 The module names are relative to ``dwave.plugins.torch``. Import from the modules: the top-level
 package exports only ``__version__``.
@@ -209,10 +226,10 @@ Example scripts
 
 The scripts are in the directory ``examples`` of the repository. Clone it, install the package
 from the clone so that the two match, and run one with ``python examples/<name>.py``. Each script
-is the long form of a section of a guide and runs offline, in seconds on a CPU unless noted. With
-``--outdir <directory>`` a script also draws the figures of its section, which needs
-``matplotlib``. The repository keeps its own copies
-in ``docs/media``, and ``examples/figure_style.py`` holds the look that the figures share.
+is the long form of a section of a guide, of the quickstart above or of a reference document,
+and runs offline, in seconds on a CPU unless noted. With ``--outdir <directory>`` a script also
+draws the figures of its section. The repository keeps its own copies in ``docs/media``, and
+``examples/figure_style.py`` holds the look that the figures share.
 
 **Models**
 
@@ -222,8 +239,9 @@ in ``docs/media``, and ``examples/figure_style.py`` holds the look that the figu
   whose edges all join a visible unit to a hidden one, on noisy copies of four patterns.
 * `examples/pseudolikelihood.py`_ fits a model on a 4-by-4 grid without a sampler, by maximum
   pseudolikelihood and by the Bethe inverse. It also estimates the inverse temperature of samples
-  that were drawn at an inverse temperature of 2, and gives the estimate's standard error. The
-  `Samplers`_ guide uses the same estimate for a device.
+  that were drawn at an inverse temperature of 2, and gives the estimate's standard error; the
+  `Samplers`_ guide applies the same estimator to a QPU. The script ends with biases so strong
+  that the samples no longer determine the fit, which then warns.
 * `examples/baselines.py`_ fits the three baselines and one deliberately wrong variant of the
   dichotomized Gaussian to a synthetic sample and prints what each captures. It then fits the
   baselines to the pattern data of ``restricted_boltzmann_machine.py``.
@@ -234,15 +252,19 @@ in ``docs/media``, and ``examples/figure_style.py`` holds the look that the figu
   sweeps that a chain needs, and sampling with observed spins held fixed.
 * `examples/parallel_tempering.py`_ samples a model with two modes, by block Gibbs and by
   parallel tempering. It then estimates the partition function and a log likelihood by annealed
-  importance sampling and checks them against enumeration.
+  importance sampling and checks them against enumeration. Last, it checks its own runs: two
+  groups of Markov chains started far apart, standard errors over the chains, and what goes
+  wrong when tempering starts from independent spins at the means of the data.
 * `examples/dimod_sampler.py`_ wraps a ``dimod`` sampler and measures and corrects the
-  inverse temperature at which it samples, with a classical sampler in place of a QPU. It needs
-  ``dwave-samplers``.
-* `examples/boltzmann_machine.py`_ trains a Boltzmann machine for three steps on a Zephyr graph,
-  one of the graph families of D-Wave's QPUs, through a ``DimodSampler``. At every step it prints
-  the estimate of the sampler's inverse temperature. It uses a classical sampler; to use a QPU
-  and that QPU's own graph, set ``use_qpu=True`` in the ``run`` call at the end of the script.
-  It needs ``dwave-samplers`` and ``dwave-graphs``, and it draws no figure.
+  inverse temperature at which it samples, with a classical ``dimod`` sampler in place of a QPU.
+  It then embeds a model in a Zephyr graph, one of the graph families of D-Wave's QPUs: every
+  node becomes a chain of qubits, and the script measures what these chains do to the samples.
+  It needs ``dwave-samplers`` and ``dwave-graphs``.
+* `examples/boltzmann_machine.py`_ trains a Boltzmann machine for three steps on a Zephyr graph
+  through a ``DimodSampler``. At every step it prints the estimate of the sampler's inverse
+  temperature. It uses a classical ``dimod`` sampler; to use a QPU and that QPU's own graph, set
+  ``use_qpu=True`` in the ``run`` call at the end of the script. It needs ``dwave-samplers`` and
+  ``dwave-graphs``, and it draws no figure.
 
 **Layers and losses**
 
@@ -257,23 +279,27 @@ in ``docs/media``, and ``examples/figure_style.py`` holds the look that the figu
 
 * `examples/evaluation.py`_ scores a Boltzmann machine and the three baselines against held-out
   data of 16 spins. It then runs the larger example of `docs/evaluation.md`_: four models scored
-  against data of 48 spins, one interaction order at a time. It takes about a minute.
+  against data of 48 spins, one interaction order at a time. It takes about a minute. The
+  functions that draw the evaluation's figures are in this script, since the package itself
+  draws nothing.
 
 Testing
 =======
 
-The tests use ``unittest``. With the package installed from source as above, from the root of the
-repository:
+The tests use ``unittest``. Install the package from source as above, then run from the root of
+the repository:
 
 .. code-block:: bash
 
     pip install -r tests/requirements.txt
     python -m unittest
 
-The suite needs no QPU. One test runs the Python code of this page, of the four guides and of the
-two documents under ``docs/``, except the code that needs a QPU. It also checks that the links
-between these pages resolve. It does not check the values in the comments. Continuous integration
-runs the suite on Linux, macOS and Windows, for Python 3.10 to 3.14.
+The suite needs no QPU and takes a few minutes. One test runs the Python code of this page, of
+the four guides and of the two documents under ``docs/``, except the code that needs a QPU. It
+also checks that the links between these pages resolve. It does not check the values in the
+comments. Another test runs every example script and checks that the scripts draw exactly the
+figures of ``docs/media``. Continuous integration runs the suite on Linux, macOS and Windows, for
+Python 3.10 to 3.14.
 
 Contributing
 ============

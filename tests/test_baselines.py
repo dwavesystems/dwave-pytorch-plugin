@@ -17,8 +17,8 @@ The bivariate-normal quadrature is checked against independent oracles (closed f
 function of SciPy where available, and a finite difference of the distribution function), the
 tetrachoric inversion by round trips, the correlation projection against Higham's published
 example, and the three models against exact moment identities plus statistical recovery of a
-known dichotomized Gaussian. Statistical assertions use sample sizes and bounds (at least eight
-standard errors) that do not flake; the random draws are seeded for reproducibility.
+known dichotomized Gaussian. Statistical assertions use numbers of rows and bounds (at least
+eight standard errors) that do not flake; the random draws are seeded for reproducibility.
 """
 
 import itertools
@@ -32,6 +32,7 @@ import torch
 from torch.special import ndtr as torch_ndtr
 from torch.special import ndtri
 
+from dwave.plugins.torch import functional
 from dwave.plugins.torch.models import (
     BASELINES,
     DichotomizedGaussian,
@@ -108,9 +109,13 @@ def random_correlation(d: int, factors: int = 2, noise: float = 0.3) -> torch.Te
     return covariance / scale[:, None] / scale[None, :]
 
 
-def is_spin_matrix(x: torch.Tensor, n: int, d: int) -> bool:
+def is_spin_matrix(spins: torch.Tensor, n: int, d: int) -> bool:
     """Shape ``(n, d)``, float32, every entry ±1."""
-    return tuple(x.shape) == (n, d) and x.dtype == torch.float32 and bool((x.abs() == 1).all())
+    return (
+        tuple(spins.shape) == (n, d)
+        and spins.dtype == torch.float32
+        and bool((spins.abs() == 1).all())
+    )
 
 
 class SeededTestCase(unittest.TestCase):
@@ -370,22 +375,40 @@ class TestNearestCorrelation(SeededTestCase):
 
 
 class TestCheckFitInput(SeededTestCase):
+    """The input check of every ``fit``: the package's spin convention, two dimensions, a row."""
+
     def test_rejects_malformed_input(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, r"spins must have 2 dimensions, \(rows, 3\)"):
             _check_fit_input(torch.ones(5), 3)  # one-dimensional
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "spins must have one column for each of the 3"):
             _check_fit_input(torch.ones(5, 4), 3)  # wrong width
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "spins must hold at least one row"):
             _check_fit_input(torch.ones(0, 3), 3)  # no rows
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, r"spins must hold only -1 and \+1"):
             _check_fit_input(torch.zeros(5, 3), 3)  # not spins
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, r"spins must hold only -1 and \+1"):
             _check_fit_input(torch.full((5, 3), 0.5), 3)  # soft spins are not spins
+        with self.assertRaisesRegex(ValueError, r"spins must hold only -1 and \+1"):
+            _check_fit_input(torch.full((5, 3), torch.nan), 3)  # unknown spins are not spins
+
+    def test_refuses_what_is_not_a_floating_tensor_of_spins(self):
+        # Refused, not converted: bits would be fitted as if they were spins, and integers and
+        # booleans used to pass or to fail inside torch, depending on the dtype
+        spins = random_spins(7, 3)
+        with self.assertRaisesRegex(ValueError, "spins must hold only -1 and .* these are bits"):
+            _check_fit_input((spins + 1) / 2, 3)
+        for cast in (spins.long(), spins.to(torch.int8), spins > 0):
+            message = f"spins must have a floating dtype, got {cast.dtype}"
+            with self.assertRaisesRegex(ValueError, message):
+                _check_fit_input(cast, 3)
+        for other in (spins.tolist(), spins.numpy()):
+            with self.assertRaisesRegex(TypeError, "spins must be a torch.Tensor, got"):
+                _check_fit_input(other, 3)
 
     def test_accepts_a_spin_matrix(self):
         _check_fit_input(random_spins(7, 3), 3)
         _check_fit_input(torch.ones(1, 3), 3)
-        _check_fit_input(torch.ones(2, 3, dtype=torch.int8), 3)  # any dtype
+        _check_fit_input(-torch.ones(2, 3, dtype=torch.float64), 3)  # any floating dtype
 
 
 class TestDichotomizedGaussian(SeededTestCase):
@@ -407,7 +430,11 @@ class TestDichotomizedGaussian(SeededTestCase):
         self.assertEqual(set(model.state_dict()), {"mu", "corr"})
         self.assertEqual(model.fit_info, {})
         self.assertIn("dim=4", repr(model))
+        # Created on torch's default device, like every module, and moved with ``.to``: the
+        # constructor takes no device
         self.assertEqual("meta", DichotomizedGaussian(4).to("meta").corr.device.type)
+        with self.assertRaisesRegex(TypeError, "device"):
+            DichotomizedGaussian(4, device="cpu")
         for bad in (0, -3):
             with self.assertRaises(ValueError):
                 DichotomizedGaussian(bad)
@@ -424,12 +451,12 @@ class TestDichotomizedGaussian(SeededTestCase):
         # correlation is exactly sin(pi/2 * N/(N+1) * r) with r the mean spin product.
         d = 5
         half = random_spins(400, d)
-        x = torch.cat([half, -half])
-        n = x.shape[0]
-        mean, raw, diagnostics = DichotomizedGaussian(d)._estimate(x)
+        data = torch.cat([half, -half])
+        n = data.shape[0]
+        mean, raw, diagnostics = DichotomizedGaussian(d)._estimate(data)
         self.assertTrue(torch.equal(mean, torch.zeros(d, dtype=F64)))
-        xd = x.to(F64)
-        r = xd.mT @ xd / n
+        data64 = data.to(F64)
+        r = data64.mT @ data64 / n
         expected = torch.sin(0.5 * math.pi * (n / (n + 1)) * r)
         off = ~torch.eye(d, dtype=torch.bool)
         self.assertLess(float((raw - expected)[off].abs().max()), 1e-10)
@@ -437,19 +464,37 @@ class TestDichotomizedGaussian(SeededTestCase):
         self.assertEqual(diagnostics["boundary_pairs"], 0)
         self.assertEqual(diagnostics["nonconverged_pairs"], 0)
 
+    def test_sign_statistics_are_the_shared_sums_in_the_dtype_of_mu(self):
+        # The column sums and the Gram matrix come from functional.column_sums_and_gram, 4096
+        # rows at a time in the dtype of mu. They are whole numbers: the bits of one product in
+        # float64, here over three chunks, whatever the dtype of the model
+        data = random_spins(9001, 5)
+        expected = (data.double().sum(0), data.double().mT @ data.double())
+        for cast in (torch.float64, torch.float32):
+            model = DichotomizedGaussian(5).to(cast)
+            with unittest.mock.patch(
+                "dwave.plugins.torch.functional.column_sums_and_gram",
+                wraps=functional.column_sums_and_gram,
+            ) as shared:
+                column_sum, gram = model._sign_statistics(data)
+            self.assertEqual(1, shared.call_count)
+            self.assertEqual((cast, cast), (column_sum.dtype, gram.dtype))
+            self.assertTrue(torch.equal(column_sum.double(), expected[0]))
+            self.assertTrue(torch.equal(gram.double(), expected[1]))
+
     def test_estimate_means_are_jeffreys_smoothed_probit_frequencies(self):
-        x = random_spins(333, 3, p_plus=0.7)
-        mean, _, _ = DichotomizedGaussian(3)._estimate(x)
-        positive = (x > 0).sum(0).to(F64)
-        expected = ndtri((positive + 0.5) / (x.shape[0] + 1))
+        data = random_spins(333, 3, p_plus=0.7)
+        mean, _, _ = DichotomizedGaussian(3)._estimate(data)
+        positive = (data > 0).sum(0).to(F64)
+        expected = ndtri((positive + 0.5) / (data.shape[0] + 1))
         self.assertLess(float((mean - expected).abs().max()), 1e-12)
 
     def test_fit_stores_a_projected_correlation_matrix_and_diagnostics(self):
         d = 6
-        x = sign_of_gaussian(torch.randn(d) * 0.5, random_correlation(d), 2000)
+        data = sign_of_gaussian(torch.randn(d) * 0.5, random_correlation(d), 2000)
         model = DichotomizedGaussian(d)
-        mean, raw, _ = model._estimate(x)
-        model.fit(x)
+        mean, raw, _ = model._estimate(data)
+        model.fit(data)
         self.assertTrue(torch.equal(model.mu, mean))
         self.assertLess(float((model.corr - model.corr.mT).abs().max()), 1e-15)
         self.assertTrue(torch.allclose(model.corr.diagonal(), torch.ones(d, dtype=F64)))
@@ -463,30 +508,31 @@ class TestDichotomizedGaussian(SeededTestCase):
         if model.fit_info["projection_iterations"] == 0:
             self.assertTrue(torch.equal(model.corr, raw))
 
-    def test_symmetric_two_plus_states_force_the_projection(self):
-        # Four spins, the six states with exactly two +1's, k copies each: every column sum is
-        # exactly zero and every pairwise product mean exactly -1/3, so the smoothed thresholds
-        # are exactly 0 and the raw tetrachoric matrix is equicorrelated with off-diagonal
-        # c = sin(pi/2 * N/(N+1) * (-1/3)) ~ -0.5, whose smallest eigenvalue 1 + 3c ~ -0.5 is
-        # infeasible. The nearest correlation matrix with eigenvalues >= FLOOR is, by symmetry,
-        # equicorrelated with 1 + 3c' = FLOOR, i.e. c' = -(1 - FLOOR)/3.
+    def test_symmetric_two_plus_configurations_force_the_projection(self):
+        # Four spins, the six configurations with exactly two +1's, k copies each: every column
+        # sum is exactly zero and every pairwise product mean exactly -1/3, so the smoothed
+        # thresholds are exactly 0 and the raw tetrachoric matrix is equicorrelated with
+        # off-diagonal c = sin(pi/2 * N/(N+1) * (-1/3)) ~ -0.5, whose smallest eigenvalue
+        # 1 + 3c ~ -0.5 is infeasible. The nearest correlation matrix with eigenvalues >= FLOOR
+        # is, by symmetry, equicorrelated with 1 + 3c' = FLOOR, i.e. c' = -(1 - FLOOR)/3.
         d, copies = 4, 50
-        states = [
+        configurations = [
             [1.0 if position in pair else -1.0 for position in range(d)]
             for pair in itertools.combinations(range(d), 2)
         ]
-        x = torch.tensor(states, dtype=torch.float32).repeat(copies, 1)
-        n = x.shape[0]
+        data = torch.tensor(configurations, dtype=torch.float32).repeat(copies, 1)
+        n = data.shape[0]
         model = DichotomizedGaussian(d)
-        mean, raw, _ = model._estimate(x)
+        mean, raw, _ = model._estimate(data)
         off = ~torch.eye(d, dtype=torch.bool)
         c = math.sin(0.5 * math.pi * (n / (n + 1)) * (-1.0 / 3.0))
         self.assertTrue(torch.equal(mean, torch.zeros(d, dtype=F64)))
         self.assertLess(float((raw[off] - c).abs().max()), 1e-10)
         self.assertLess(float(torch.linalg.eigvalsh(raw).min()), -0.4)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
-            model.fit(x)
+        # The projection converges, and it moves every pair by 0.165: more than the standard
+        # error of one pairwise solution, (pi/2)/sqrt(300) = 0.0907, so the fit warns
+        with self.assertWarnsRegex(RuntimeWarning, "moved a latent correlation by 0.165"):
+            model.fit(data)
         c_projected = -(1.0 - FLOOR) / 3.0
         self.assertGreater(model.fit_info["projection_iterations"], 0)
         self.assertLessEqual(model.fit_info["projection_residual"], 1e-8)
@@ -497,17 +543,60 @@ class TestDichotomizedGaussian(SeededTestCase):
         self.assertAlmostEqual(model.fit_info["projection_max_change"], c_projected - c, delta=1e-3)
         torch.linalg.cholesky(model.corr)
         # The fitted model's spins: zero means and Sheppard's (2/pi) arcsin(c') ~ -0.216.
-        y = model.sample(65536).to(F64)
-        self.assertLess(float(y.mean(0).abs().max()), 0.04)  # se = 0.004
-        spin_corr = torch.corrcoef(y.mT)[off]
+        samples = model.sample(65536).to(F64)
+        self.assertLess(float(samples.mean(0).abs().max()), 0.04)  # standard error 0.004
+        spin_corr = torch.corrcoef(samples.mT)[off]
         self.assertLess(float((spin_corr - 2 / math.pi * math.asin(c_projected)).abs().max()), 0.04)
 
+    def test_projection_warns_beyond_the_sampling_error_of_a_pair(self):
+        # Four spins and the same law at two numbers of rows: the six configurations with
+        # exactly two +1's, 4 * copies rows each, and the eight configurations with one or three
+        # +1's, copies rows each.
+        # Every column sum is exactly zero and the mean product of every pair exactly -1/4, so
+        # the raw tetrachoric matrix is equicorrelated at c = sin(pi/2 * N/(N+1) * (-1/4)) ~
+        # -0.38, below the -1/3 that four normal variables allow. The projection moves every
+        # pair to c' = -(1 - FLOOR)/3, by 0.049 whatever N. The yardstick (pi/2)/sqrt(N), the
+        # standard error of one pairwise solution, is 0.062 at N = 640, where the fit stays
+        # silent, and 0.031 at N = 2560, where the move is more than sampling noise explains
+        d = 4
+        configurations = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=d)))
+        plus = (configurations > 0).sum(1)
+        for copies, expect_warning in ((20, False), (80, True)):
+            data = torch.cat([
+                configurations[plus == 2].repeat(4 * copies, 1),
+                configurations[plus % 2 == 1].repeat(copies, 1),
+            ])
+            n = data.shape[0]
+            change = -(1.0 - FLOOR) / 3.0 - math.sin(0.5 * math.pi * (n / (n + 1)) * (-0.25))
+            noise = 0.5 * math.pi / math.sqrt(n)
+            self.assertEqual(expect_warning, change > noise)
+            model = DichotomizedGaussian(d)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                model.fit(data)
+            # the record is the same with and without the warning
+            self.assertGreater(model.fit_info["projection_iterations"], 0)
+            self.assertLessEqual(model.fit_info["projection_residual"], 1e-8)
+            self.assertAlmostEqual(model.fit_info["projection_max_change"], change, delta=1e-3)
+            self.assertEqual(set(model.fit_info), self.FIT_INFO_KEYS)
+            with self.subTest(rows=n):
+                if not expect_warning:
+                    self.assertEqual([], caught)
+                    continue
+                (warning,) = caught
+                self.assertIs(warning.category, RuntimeWarning)
+                self.assertEqual(warning.filename, __file__)  # the line that called fit
+                # the message names the size of the move and the yardstick it exceeds
+                moved = model.fit_info["projection_max_change"]
+                self.assertIn(f"moved a latent correlation by {moved:.3g}", str(warning.message))
+                self.assertIn(f"(pi/2)/sqrt(N) = {noise:.3g} at N = {n} rows", str(warning.message))
+
     def test_degenerate_column_warns_and_decouples(self):
-        x = random_spins(200, 3)
-        x[:, 1] = 1.0
+        data = random_spins(200, 3)
+        data[:, 1] = 1.0
         model = DichotomizedGaussian(3)
         with self.assertWarnsRegex(RuntimeWarning, "only one sign") as caught:
-            model.fit(x)
+            model.fit(data)
         # the warning is attributed to the line that called fit, so that Python's default
         # filter shows it once per call site, and the record counts the column
         self.assertEqual(caught.filename, __file__)
@@ -524,11 +613,11 @@ class TestDichotomizedGaussian(SeededTestCase):
         d, n = 5, 65536
         mu = torch.rand(d, dtype=F64) * 1.6 - 0.8
         corr = random_correlation(d)
-        x = sign_of_gaussian(mu, corr, n)
+        data = sign_of_gaussian(mu, corr, n)
         model = DichotomizedGaussian(d)
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
-            model.fit(x)
+            model.fit(data)
         self.assertLess(float((model.mu - mu).abs().max()), 0.06)
         self.assertLess(float((model.corr - corr).abs().max()), 0.08)
         self.assertEqual(model.fit_info["constant_columns"], 0)
@@ -537,11 +626,11 @@ class TestDichotomizedGaussian(SeededTestCase):
 
     def test_boundary_warning_is_attributed_to_the_caller(self):
         # two identical columns: their pair is stored at the correlation cap
-        x = random_spins(400, 3)
-        x[:, 2] = x[:, 0]
+        data = random_spins(400, 3)
+        data[:, 2] = data[:, 0]
         model = DichotomizedGaussian(3)
         with self.assertWarnsRegex(RuntimeWarning, "correlation boundary for 1 pairs") as caught:
-            model.fit(x)
+            model.fit(data)
         self.assertEqual(caught.filename, __file__)
         self.assertEqual(model.fit_info["boundary_pairs"], 1)
         self.assertEqual(model.fit_info["constant_columns"], 0)
@@ -549,23 +638,24 @@ class TestDichotomizedGaussian(SeededTestCase):
 
     def test_samples_reproduce_the_fitted_moments(self):
         d, n = 5, 65536
-        x = sign_of_gaussian(torch.rand(d, dtype=F64) - 0.5, random_correlation(d), n)
+        data = sign_of_gaussian(torch.rand(d, dtype=F64) - 0.5, random_correlation(d), n)
         model = DichotomizedGaussian(d)
-        model.fit(x)
-        y = model.sample(n)
-        self.assertTrue(is_spin_matrix(y, n, d))
-        xd, yd = x.to(F64), y.to(F64)
-        self.assertLess(float((xd.mean(0) - yd.mean(0)).abs().max()), 0.05)  # se ~0.006
+        model.fit(data)
+        samples = model.sample(n)
+        self.assertTrue(is_spin_matrix(samples, n, d))
+        data64, samples64 = data.to(F64), samples.to(F64)
+        # standard errors of about 0.006 and 0.007
+        self.assertLess(float((data64.mean(0) - samples64.mean(0)).abs().max()), 0.05)
         self.assertLess(
-            float((torch.corrcoef(xd.mT) - torch.corrcoef(yd.mT)).abs().max()), 0.06
-        )  # se ~0.007
+            float((torch.corrcoef(data64.mT) - torch.corrcoef(samples64.mT)).abs().max()), 0.06
+        )
 
     def test_sample_shape_dtype_device_and_generator(self):
         model = DichotomizedGaussian(4)
         model.fit(random_spins(64, 4))
-        y = model.sample(17, generator=torch.Generator().manual_seed(1))
-        self.assertTrue(is_spin_matrix(y, 17, 4))
-        self.assertEqual(y.device, model.corr.device)
+        samples = model.sample(17, generator=torch.Generator().manual_seed(1))
+        self.assertTrue(is_spin_matrix(samples, 17, 4))
+        self.assertEqual(samples.device, model.corr.device)
         self.assertTrue(is_spin_matrix(DichotomizedGaussian(3).sample(5), 5, 3))  # unfitted: coins
 
     def test_cholesky_factor_is_kept_until_the_correlations_change(self):
@@ -607,11 +697,34 @@ class TestDichotomizedGaussian(SeededTestCase):
 
 
 class TestIndependentBernoulli(SeededTestCase):
-    def test_fit_sets_the_plus_probabilities_exactly(self):
-        x = random_spins(100, 4, p_plus=0.3)
+    def test_an_unfitted_baseline_is_the_uniform_one(self):
+        # Before fit, every spin is a fair coin, held in a buffer like the state of the sibling
+        # baselines: the construction draws nothing, and nothing is a trainable parameter
+        torch.manual_seed(5)
+        expected = torch.rand(3)
+        torch.manual_seed(5)
         model = IndependentBernoulli(4)
-        model.fit(x)
-        exact = (x > 0).sum(0).to(F64) / x.shape[0]  # the frequency of +1, as a rational
+        self.assertTrue(torch.equal(torch.rand(3), expected))  # the global generator is untouched
+        self.assertTrue(torch.equal(model.p, torch.full((4,), 0.5)))
+        self.assertEqual([], list(model.parameters()))
+        self.assertEqual(["p"], [name for name, _ in model.named_buffers()])
+        self.assertFalse(model.p.requires_grad)
+        n = 20000
+        samples = model.sample(n, generator=torch.Generator().manual_seed(4))
+        self.assertTrue(is_spin_matrix(samples, n, 4))
+        # the standard error of a mean is 1/sqrt(n) = 0.007
+        self.assertLess(float(samples.mean(0).abs().max()), 0.05)
+        with self.subTest("A state saved while p was a parameter still loads"):
+            saved = {"p": torch.nn.Parameter(torch.tensor([0.25, 0.5, 0.75, 1.0]))}
+            model.load_state_dict(saved)
+            self.assertEqual(model.p.tolist(), [0.25, 0.5, 0.75, 1.0])
+            self.assertTrue(bool((model.sample(50)[:, 3] == 1).all()))
+
+    def test_fit_sets_the_plus_probabilities_exactly(self):
+        data = random_spins(100, 4, p_plus=0.3)
+        model = IndependentBernoulli(4)
+        model.fit(data)
+        exact = (data > 0).sum(0).to(F64) / data.shape[0]  # the frequency of +1, as a rational
         self.assertLess(float((model.p.detach().to(F64) - exact).abs().max()), 1e-6)  # float32
         self.assertEqual(set(model.state_dict()), {"p"})
         self.assertIn("dim=4", repr(model))
@@ -623,41 +736,43 @@ class TestIndependentBernoulli(SeededTestCase):
 
     def test_samples_match_the_fitted_means(self):
         d, n = 6, 20000
-        x = random_spins(500, d, p_plus=0.65)
+        data = random_spins(500, d, p_plus=0.65)
         model = IndependentBernoulli(d)
-        model.fit(x)
-        y = model.sample(n, generator=torch.Generator().manual_seed(2))
-        self.assertTrue(is_spin_matrix(y, n, d))
+        model.fit(data)
+        samples = model.sample(n, generator=torch.Generator().manual_seed(2))
+        self.assertTrue(is_spin_matrix(samples, n, d))
         # each spin mean has standard error <= 1/sqrt(n) = 0.007: 0.05 is seven of them
-        self.assertLess(float((y.mean(0) - x.mean(0)).abs().max()), 0.05)
+        self.assertLess(float((samples.mean(0) - data.mean(0)).abs().max()), 0.05)
 
     def test_constant_columns_stay_constant(self):
-        x = random_spins(50, 3)
-        x[:, 0], x[:, 2] = 1.0, -1.0
+        data = random_spins(50, 3)
+        data[:, 0], data[:, 2] = 1.0, -1.0
         model = IndependentBernoulli(3)
-        model.fit(x)
-        y = model.sample(200)
-        self.assertTrue(bool((y[:, 0] == 1).all()) and bool((y[:, 2] == -1).all()))
-        self.assertTrue(bool((y[:, 1] == 1).any()) and bool((y[:, 1] == -1).any()))
+        model.fit(data)
+        samples = model.sample(200)
+        self.assertTrue(bool((samples[:, 0] == 1).all()) and bool((samples[:, 2] == -1).all()))
+        self.assertTrue(bool((samples[:, 1] == 1).any()) and bool((samples[:, 1] == -1).any()))
 
 
 class TestUniformBernoulli(SeededTestCase):
     def test_fit_validates_and_ignores_the_data(self):
         model = UniformBernoulli(3)
         model.fit(torch.ones(20, 3))  # all +1: a fitted model would be constant; this one is not
-        y = model.sample(400)
-        self.assertTrue(is_spin_matrix(y, 400, 3))
-        self.assertTrue(bool((y == -1).any(dim=0).all()))
+        samples = model.sample(400)
+        self.assertTrue(is_spin_matrix(samples, 400, 3))
+        self.assertTrue(bool((samples == -1).any(dim=0).all()))
         for bad in (torch.ones(5), torch.ones(5, 4), torch.ones(0, 3), torch.zeros(5, 3)):
             with self.assertRaises(ValueError):
                 model.fit(bad)
 
     def test_samples_are_fair_coins(self):
         d, n = 5, 20000
-        y = UniformBernoulli(d).sample(n, generator=torch.Generator().manual_seed(3))
-        self.assertTrue(is_spin_matrix(y, n, d))
-        self.assertLess(float(y.mean(0).abs().max()), 0.05)  # se = 1/sqrt(n) = 0.007
-        self.assertLess(float(torch.corrcoef(y.to(F64).mT).fill_diagonal_(0).abs().max()), 0.05)
+        samples = UniformBernoulli(d).sample(n, generator=torch.Generator().manual_seed(3))
+        self.assertTrue(is_spin_matrix(samples, n, d))
+        # the standard error of a mean and of a correlation is 1/sqrt(n) = 0.007
+        self.assertLess(float(samples.mean(0).abs().max()), 0.05)
+        correlations = torch.corrcoef(samples.to(F64).mT).fill_diagonal_(0)
+        self.assertLess(float(correlations.abs().max()), 0.05)
 
     def test_anchor_buffer_carries_the_device(self):
         model = UniformBernoulli(2)
@@ -674,15 +789,67 @@ class TestRegistry(SeededTestCase):
         self.assertIs(BASELINES["dichotomized"], DichotomizedGaussian)
 
     def test_every_baseline_implements_the_protocol(self):
-        x = random_spins(128, 4)
+        data = random_spins(128, 4)
         for name, cls in BASELINES.items():
             model = cls(4)
             self.assertTrue(callable(model.fit) and callable(model.sample), name)
-            model.fit(x)
+            model.fit(data)
             self.assertTrue(is_spin_matrix(model.sample(6), 6, 4), name)
             self.assertTrue(
                 is_spin_matrix(model.sample(6, generator=torch.Generator()), 6, 4), name
             )
+            with self.subTest(baseline=name, case="the arguments by their names"):
+                model.fit(spins=data)
+                self.assertTrue(is_spin_matrix(model.sample(num_samples=6), 6, 4))
+                # the names they had before are refused
+                with self.assertRaisesRegex(TypeError, "'x'"):
+                    model.fit(x=data)
+                with self.assertRaisesRegex(TypeError, "'n'"):
+                    model.sample(n=6)
+
+    def test_every_baseline_checks_its_inputs(self):
+        # The same checks and the same errors behind the one interface: spins by the package's
+        # convention in fit, a number of rows in sample, a number of spins at construction
+        data = random_spins(128, 4)
+        dtype = "spins must have a floating dtype, got torch"
+        wrong_spins = {
+            "integers": (data.long(), ValueError, f"{dtype}.int64"),
+            "booleans": (data > 0, ValueError, f"{dtype}.bool"),
+            "bits": ((data + 1) / 2, ValueError, "these are bits"),
+            "soft spins": (0.5 * data, ValueError, r"spins must hold only -1 and \+1"),
+            "another width": (data[:, :3], ValueError, "one column for each of the 4 variables"),
+            "three dimensions": (data[None], ValueError, "spins must have 2 dimensions"),
+            "no rows": (data[:0], ValueError, "spins must hold at least one row"),
+            "a list": (data.tolist(), TypeError, "spins must be a torch.Tensor, got list"),
+            "a NumPy array": (data.numpy(), TypeError, "spins must be a torch.Tensor, got ndarray"),
+        }
+        for name, cls in BASELINES.items():
+            model = cls(4)
+            model.fit(data)
+            fitted = {key: value.clone() for key, value in model.state_dict().items()}
+            for case, (wrong, error, message) in wrong_spins.items():
+                with self.subTest(baseline=name, fit=case), self.assertRaisesRegex(error, message):
+                    model.fit(wrong)
+            with self.subTest(baseline=name, case="a refused input leaves the fit as it was"):
+                for key, value in model.state_dict().items():
+                    self.assertTrue(torch.equal(value, fitted[key]), key)
+            with self.subTest(baseline=name, case="a number of rows"):
+                # a negative count used to give one row of independent spins, and an error
+                # from inside torch in the two other baselines
+                for negative in (-1, -5):
+                    with self.assertRaisesRegex(ValueError, "num_samples must be a number of rows"):
+                        model.sample(negative)
+                with self.assertRaisesRegex(TypeError, "num_samples must be an int, got float"):
+                    model.sample(2.5)
+                empty = model.sample(0)  # no row is a valid draw
+                self.assertEqual(((0, 4), torch.float32), (tuple(empty.shape), empty.dtype))
+                self.assertTrue(is_spin_matrix(model.sample(np.int64(3)), 3, 4))
+            with self.subTest(baseline=name, case="a number of spins"):
+                for bad in (0, -3):
+                    with self.assertRaisesRegex(ValueError, "dim must be positive"):
+                        cls(bad)
+                with self.assertRaisesRegex(TypeError, "dim must be an int, got float"):
+                    cls(4.0)
 
 
 if __name__ == "__main__":

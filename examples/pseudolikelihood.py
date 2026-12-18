@@ -14,21 +14,28 @@
 """Fits without a sampler: maximum pseudolikelihood and the Bethe inverse for a fully visible
 Boltzmann machine, and the inverse temperature at which spins were sampled.
 
-The script plants a Boltzmann machine on a 4-by-4 grid with known biases and draws 20,000
-samples of it with a ``BlockSampler``. Two estimators then recover the biases from the samples
-alone. Maximum pseudolikelihood (``fit_pseudolikelihood``) is a convex optimization: no sampler
-is involved. The Bethe inverse (``fit_bethe``) is a closed form in the means and covariances of
-the samples. The script scores both estimates on held-out samples. It then draws samples of the
-planted model at inverse temperature 2 and recovers that temperature with
-``fit_inverse_temperature``, with a standard error, as one estimates the effective inverse
-temperature of a quantum annealer from its reads.
+The script builds a *teacher*, a Boltzmann machine on a 4-by-4 grid with known biases (the
+teacher of ``examples/quickstart.py``), and draws 20,000 samples of it with a ``BlockSampler``.
+Two estimators then recover the biases from the samples alone. Maximum pseudolikelihood
+(``fit_pseudolikelihood``) is a convex optimization: no sampler is involved. The Bethe inverse
+(``fit_bethe``) is a closed form in the means and covariances of the samples. The script scores
+both estimates on held-out samples. It then draws samples of the teacher at inverse temperature
+2 and recovers that inverse temperature with ``fit_inverse_temperature``, with a standard error,
+as one estimates the effective inverse temperature of a quantum annealer from its reads.
 
-Last, the script repeats the two fits on a copy of the planted model whose quadratic biases are
-three times as strong. Block-Gibbs chains mix slowly at such biases, so the copy is sampled
-exactly, by enumerating its 65,536 configurations. Maximum pseudolikelihood still recovers the
-biases. The Bethe inverse, an approximation on a graph with loops, does not: some of its
-estimates are too strong, others too weak, and an edge whose equation has no solution is given a
-bound and flagged.
+The script then repeats the two fits on a copy of the teacher whose quadratic biases are three
+times as strong, with the same linear biases. Block-Gibbs chains mix slowly at such biases, so
+the copy is sampled exactly, by enumerating its 65,536 configurations. Maximum pseudolikelihood
+still recovers the biases. The Bethe inverse, an approximation on a graph with loops, does not:
+some of its estimates are too strong, others too weak, and an edge whose equation has no
+solution is given a bound and flagged.
+
+Last, the script fits a copy with quadratic biases five times as strong. There the samples no
+longer determine the estimate: it is off by up to 8.5. The fit warns, because it finds both of
+the signs that it looks for. Its result carries them in the fields ``predicted`` and
+``max_abs_bias``. An ``l2`` penalty bounds the estimate. The signs are hints, not proofs: an
+undetermined estimate can show neither, and a determined one can show the first (see
+``fit_pseudolikelihood``).
 
 The script is the long form of the section "Fit without a sampler" of the models guide,
 ``dwave/plugins/torch/models/README.md``. With ``--outdir`` it draws the figure of that section,
@@ -38,6 +45,8 @@ The script is the long form of the section "Fit without a sampler" of the models
 """
 import argparse
 import itertools
+import math
+import warnings
 
 import networkx as nx
 import torch
@@ -46,60 +55,73 @@ from dwave.plugins.torch.bethe import fit_bethe
 from dwave.plugins.torch.models import GraphRestrictedBoltzmannMachine
 from dwave.plugins.torch.pseudolikelihood import (
     fit_inverse_temperature,
+    fit_pseudolikelihood,
     negative_log_pseudolikelihood,
 )
 from dwave.plugins.torch.samplers import BlockSampler
 
 STRONGER = 3.0  # factor on the quadratic biases of the strongly coupled copy
+STRONGEST = 5.0  # factor at which the samples no longer determine the estimate
 
 
 def exact_samples(model, num_samples: int, beta: float = 1.0, generator=None) -> torch.Tensor:
     """Samples of the Boltzmann distribution of a small model at inverse temperature ``beta``,
     by enumerating its configurations."""
-    states = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=model.n_nodes)))
+    configurations = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=model.n_nodes)))
     with torch.no_grad():
-        probabilities = torch.softmax(-beta * model(states), 0)
+        # In float64: a draw then does not depend on how the last digit of an energy rounds
+        energies = model.energy(
+            configurations.double(),
+            linear=model.linear.double(),
+            quadratic=model.quadratic.double(),
+        )
+        probabilities = torch.softmax(-beta * energies, 0)
     rows = torch.multinomial(probabilities, num_samples, replacement=True, generator=generator)
-    return states[rows]
+    return configurations[rows]
 
 
 def run(num_samples: int = 20_000, seed: int = 0, outdir: str | None = None) -> dict:
-    """Fit a planted model by maximum pseudolikelihood and by the Bethe inverse, and estimate
-    the temperature of its samples.
+    """Fit a teacher's biases to its samples by maximum pseudolikelihood and by the Bethe
+    inverse, and estimate the inverse temperature of its samples.
 
     Args:
         num_samples (int): Samples that each fit of the biases is given.
-        seed (int): Seed of the planted biases; the samplers are seeded with ``seed``,
+        seed (int): Seed of the teacher's biases; the samplers are seeded with ``seed``,
             ``seed + 1`` and ``seed + 2``.
         outdir (str, optional): Directory for the figure, or ``None`` to print only.
 
     Returns:
-        dict: The diagnostics of the pseudolikelihood fit, the Bethe estimate, the largest
-        errors of the quadratic biases of both, on the planted model and on its strongly coupled
-        copy, and the temperature estimates.
+        dict: The pseudolikelihood fit with its diagnostics, the Bethe estimate, the largest
+        errors of the quadratic biases of both, on the teacher and on its strongly coupled
+        copy, the two estimates of an inverse temperature, and the two fits of the copy that the
+        samples do not determine, without (``"undetermined"``) and with a penalty
+        (``"bounded"``).
     """
     generator = torch.Generator().manual_seed(seed)
     graph = nx.grid_2d_graph(4, 4)  # 16 nodes and 24 edges
-    truth = GraphRestrictedBoltzmannMachine(
+    teacher = GraphRestrictedBoltzmannMachine(
         graph.nodes,
         graph.edges,
         linear=0.3 * torch.randn(16, generator=generator),
         quadratic=0.5 * torch.randn(24, generator=generator),
     )
     # Stand-in for your data: samples of this model with known biases, and 5000 held out. One
-    # chain per row; schedule=[1.0] * 100 means 100 sweeps at inverse temperature 1
-    data = BlockSampler(truth, num_chains=num_samples, schedule=[1.0] * 100, seed=seed).sample()
-    held_out = BlockSampler(truth, num_chains=5000, schedule=[1.0] * 100, seed=seed + 1).sample()
+    # chain per row, after 100 sweeps at the sampler's default inverse temperature, 1
+    data = BlockSampler(teacher, num_chains=num_samples, seed=seed).sample(sweeps=100)
+    held_out = BlockSampler(teacher, num_chains=5000, seed=seed + 1).sample(sweeps=100)
 
     def largest_error(estimate: torch.Tensor, planted: torch.Tensor) -> float:
         """The largest absolute difference between estimated and planted biases."""
         return float((estimate.detach() - planted.detach()).abs().max())
 
-    # 1. Maximum pseudolikelihood: the biases of a fresh model are replaced by the estimate
+    # 1. Maximum pseudolikelihood: a function of a graph and data. A fresh model serves as the
+    # graph, and its setters then take the estimate, cast to the dtype of the model
     model = GraphRestrictedBoltzmannMachine(graph.nodes, graph.edges)
-    fit = model.fit_pseudolikelihood(data)
-    error_linear = largest_error(model.linear, truth.linear)
-    error_quadratic = largest_error(model.quadratic, truth.quadratic)
+    fit = fit_pseudolikelihood(model, data)
+    model.set_linear(fit.linear)
+    model.set_quadratic(fit.quadratic)
+    error_linear = largest_error(model.linear, teacher.linear)
+    error_quadratic = largest_error(model.quadratic, teacher.quadratic)
     print(f"Maximum pseudolikelihood: {fit.nlpl:.4f} nats per configuration after "
           f"{fit.n_iterations} L-BFGS iterations, converged={fit.converged}")
     print(f"  largest error of a linear bias {error_linear:.4f}, of a quadratic bias "
@@ -108,9 +130,9 @@ def run(num_samples: int = 20_000, seed: int = 0, outdir: str | None = None) -> 
     # 2. The Bethe inverse: every bias in closed form; the function returns the estimate and
     # leaves the model as it is
     bethe = fit_bethe(model, data)
-    error_bethe = largest_error(bethe.quadratic, truth.quadratic)
+    error_bethe = largest_error(bethe.quadratic, teacher.quadratic)
     print(f"Bethe inverse: largest error of a linear bias "
-          f"{largest_error(bethe.linear, truth.linear):.4f}, of a quadratic bias "
+          f"{largest_error(bethe.linear, teacher.linear):.4f}, of a quadratic bias "
           f"{error_bethe:.4f}; {int(bethe.capped.sum())} of {model.n_edges} edges capped")
 
     # Both estimates, and the planted biases, scored on held-out samples: smaller is better
@@ -119,38 +141,35 @@ def run(num_samples: int = 20_000, seed: int = 0, outdir: str | None = None) -> 
             pseudolikelihood=float(negative_log_pseudolikelihood(model, held_out)),
             bethe=float(negative_log_pseudolikelihood(
                 model, held_out, linear=bethe.linear, quadratic=bethe.quadratic)),
-            planted=float(negative_log_pseudolikelihood(truth, held_out)),
+            planted=float(negative_log_pseudolikelihood(teacher, held_out)),
         )
     print("Negative log-pseudolikelihood of held-out samples, in nats per configuration: "
           + ", ".join(f"{name} {value:.4f}" for name, value in scores.items()))
 
-    # 3. The temperature fit: the planted biases are the fixed Hamiltonian of samples drawn at
-    # inverse temperature 2
+    # 3. The inverse temperature: the planted biases are held fixed, and the samples are drawn
+    # at inverse temperature 2
     beta_true = 2.0
-    cold = BlockSampler(truth, num_chains=5000, schedule=[beta_true] * 200, seed=seed + 2).sample()
-    temperature = fit_inverse_temperature(truth, cold)
-    print(f"Inverse temperature of samples drawn at {beta_true}: {float(temperature.beta):.4f} "
-          f"± {float(temperature.beta_stderr):.4f}")
-    # The method of the model returns the same estimate alone, as a float
-    print(f"  the same from truth.estimate_beta(cold): {truth.estimate_beta(cold):.4f}")
+    sampler = BlockSampler(teacher, num_chains=5000, beta=beta_true, seed=seed + 2)
+    cold = sampler.sample(sweeps=200)
+    estimate = fit_inverse_temperature(teacher, cold)
+    print(f"Inverse temperature of samples drawn at {beta_true}: {float(estimate.beta):.4f} "
+          f"± {float(estimate.standard_error):.4f}, converged={bool(estimate.converged)}")
     # Against the fitted model, the training data are at unit inverse temperature, up to the
     # rounding of the estimate to the model's float32 parameters
     own = fit_inverse_temperature(model, data)
     print(f"Inverse temperature of the training data under the fitted model: "
           f"{float(own.beta):.6f}")
 
-    # The same two fits where the spins depend on each other strongly: a copy of the planted
+    # The same two fits where the spins depend on each other strongly: a copy of the teacher
     # model with stronger quadratic biases, sampled exactly
     strong = GraphRestrictedBoltzmannMachine(
         graph.nodes,
         graph.edges,
-        linear=truth.linear.detach(),
-        quadratic=STRONGER * truth.quadratic.detach(),
+        linear=teacher.linear.detach(),
+        quadratic=STRONGER * teacher.quadratic.detach(),
     )
     strong_data = exact_samples(strong, num_samples, generator=generator)
-    strong_fit = GraphRestrictedBoltzmannMachine(graph.nodes, graph.edges).fit_pseudolikelihood(
-        strong_data
-    )
+    strong_fit = fit_pseudolikelihood(strong, strong_data)  # the model serves as the graph
     strong_bethe = fit_bethe(strong, strong_data)
     error_strong = largest_error(strong_fit.quadratic, strong.quadratic.double())
     error_strong_bethe = largest_error(strong_bethe.quadratic, strong.quadratic.double())
@@ -166,22 +185,62 @@ def run(num_samples: int = 20_000, seed: int = 0, outdir: str | None = None) -> 
                                    strong.quadratic.double()[~capped])
     print(f"  the capped biases are {values} (planted: {planted}); the largest error of the "
           f"other Bethe estimates is {error_uncapped:.4f}")
+    # How many of the other Bethe estimates are as close as every pseudolikelihood estimate is
+    others = (strong_bethe.quadratic - strong.quadratic.detach().double())[~capped].abs()
+    far = others[others > error_strong]
+    off = (f"; the other {far.numel()} are off by {float(far.min()):.2f} to "
+           f"{float(far.max()):.2f}") if far.numel() else ""
+    print(f"  of these other {others.numel()} Bethe estimates, {others.numel() - far.numel()} "
+          f"are within {error_strong:.2f} of the planted bias{off}")
+    # The pseudolikelihood fit did not warn: neither of its two signs of an undetermined
+    # estimate is present. No spin sits where its neighbours put it in every row, and the
+    # largest bias is below 0.5 * log(num_samples), the largest that a spin without neighbours
+    # can get from that many rows
+    bound = 0.5 * math.log(num_samples)
+    print(f"  maximum pseudolikelihood: {int(strong_fit.predicted.sum())} spins predicted by "
+          f"their neighbours in every row, largest absolute bias {strong_fit.max_abs_bias:.2f} "
+          f"against a bound of {bound:.2f}")
+
+    # Five times as strong: the samples no longer determine the estimate, and here the fit warns.
+    # A penalty bounds the estimate; l2 = 1 / num_samples weighs like one more row
+    strongest = GraphRestrictedBoltzmannMachine(
+        graph.nodes,
+        graph.edges,
+        linear=teacher.linear.detach(),
+        quadratic=STRONGEST * teacher.quadratic.detach(),
+    )
+    strongest_data = exact_samples(strongest, num_samples, generator=generator)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        undetermined = fit_pseudolikelihood(strongest, strongest_data)
+    bounded = fit_pseudolikelihood(strongest, strongest_data, l2=1 / num_samples)
+    error_strongest = largest_error(undetermined.quadratic, strongest.quadratic.double())
+    error_bounded = largest_error(bounded.quadratic, strongest.quadratic.double())
+    print(f"Quadratic biases {STRONGEST:g} times as strong: largest error of a quadratic bias "
+          f"{error_strongest:.2f} by maximum pseudolikelihood, converged={undetermined.converged}; "
+          f"{int(undetermined.predicted.sum())} spin predicted by its neighbours in every row, "
+          f"largest absolute bias {undetermined.max_abs_bias:.2f} against a bound of {bound:.2f}")
+    for warning in caught:
+        print(f"  the fit warned: {warning.message}")
+    print(f"  with l2 = 1 / num_samples: largest error of a quadratic bias {error_bounded:.2f}, "
+          f"largest absolute bias {bounded.max_abs_bias:.2f}")
 
     if outdir is not None:
         render_fits(
-            [(truth.quadratic.detach(), model.quadratic.detach(), bethe),
+            [(teacher.quadratic.detach(), model.quadratic.detach(), bethe),
              (strong.quadratic.detach(), strong_fit.quadratic, strong_bethe)],
             outdir,
         )
     return dict(fit=fit, bethe=bethe, error_linear=error_linear, error_quadratic=error_quadratic,
-                error_bethe=error_bethe, scores=scores, temperature=temperature,
-                own_temperature=own, error_strong=error_strong,
-                error_strong_bethe=error_strong_bethe, strong_bethe=strong_bethe)
+                error_bethe=error_bethe, scores=scores, inverse_temperature=estimate,
+                own_inverse_temperature=own, error_strong=error_strong,
+                error_strong_bethe=error_strong_bethe, strong_bethe=strong_bethe,
+                strong_fit=strong_fit, undetermined=undetermined, bounded=bounded)
 
 
 def render_fits(panels: list, outdir: str) -> None:
     """Draw ``models_sampler_free_fits.png``: the estimated against the planted quadratic biases
-    for both estimators, on the planted model and on its strongly coupled copy.
+    for both estimators, on the teacher and on its strongly coupled copy.
 
     Args:
         panels (list): Per model, the planted quadratic biases, their estimate by maximum
@@ -190,8 +249,8 @@ def render_fits(panels: list, outdir: str) -> None:
     """
     import figure_style as fs
 
-    titles = ("Weak dependence: both estimates recover the biases",
-              f"Biases {STRONGER:g} times as strong: some Bethe estimates are off")
+    titles = ("The teacher's biases: both estimates recover them",
+              f"Quadratic biases × {STRONGER:g}: some Bethe estimates are off")
     fig, axes = fs.new_figure(ncols=2)
     for ax, name, (planted, pseudolikelihood, bethe) in zip(axes, titles, panels):
         # Where the two estimates agree, the smaller mark sits inside the larger one
@@ -200,11 +259,12 @@ def render_fits(panels: list, outdir: str) -> None:
         ax.plot(planted.tolist(), bethe.quadratic.tolist(), color=fs.VERMILLION,
                 label="Bethe inverse", **{**fs.POINTS, "markersize": 4.8, "markeredgewidth": 0.7})
         # A capped edge is ringed and named: its bias is a bound, not an estimate
-        for x, y in zip(planted[bethe.capped].tolist(), bethe.quadratic[bethe.capped].tolist()):
-            ax.plot([x], [y], linestyle="none", marker="o", markersize=15,
+        capped = zip(planted[bethe.capped].tolist(), bethe.quadratic[bethe.capped].tolist())
+        for true_bias, bound in capped:
+            ax.plot([true_bias], [bound], linestyle="none", marker="o", markersize=15,
                     markerfacecolor="none", markeredgecolor=fs.MUTED, markeredgewidth=1.2)
-            ax.annotate("capped", xy=(x, y), xytext=(12, 0), textcoords="offset points",
-                        va="center", fontsize=9, color=fs.MUTED)
+            ax.annotate("capped", xy=(true_bias, bound), xytext=(12, 0),
+                        textcoords="offset points", va="center", fontsize=9, color=fs.MUTED)
         fs.style(ax)
         fs.identity_line(ax)
         ax.set_xlabel("true quadratic bias")

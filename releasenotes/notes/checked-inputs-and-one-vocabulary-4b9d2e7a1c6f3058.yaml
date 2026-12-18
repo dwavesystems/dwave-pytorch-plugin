@@ -1,0 +1,379 @@
+---
+features:
+  - |
+    New module ``dwave.plugins.torch.spins`` states the spin convention once. A spin is ``-1`` or
+    ``+1`` in a floating tensor with one column per variable. ``validate_spins`` raises unless a
+    tensor holds spins; with ``unknown=True`` it also admits ``torch.nan``, the mark of an
+    unknown spin. ``validate_soft_spins`` admits soft spins: values anywhere in ``[-1, 1]``, such
+    as the output of a ``tanh``. It refuses a tensor that holds only 0s and 1s: these are bits,
+    not soft spins. The models, layers, losses, samplers, fits, baselines and the evaluation
+    check the spins they take with one of the two.
+  - |
+    New module ``dwave.plugins.torch.functional`` holds the mathematics on plain tensors, each
+    formula once: ``energy``, ``effective_field``, ``scattered_effective_field``,
+    ``excitation_energies``, ``sufficient_statistics``, ``column_sums_and_gram``, ``moments``,
+    ``free_energy``, ``log_two_cosh``, ``draw_spins`` and ``block_gibbs_sweep_``. These
+    functions check nothing. Call them in a loop of your own, on tensors that you have checked
+    once.
+    ``column_sums_and_gram`` returns the sum of every column of spins and their Gram matrix:
+    the sum over the rows of the product of every two columns. It accumulates both over chunks
+    of rows, in ``torch.float64`` by default. ``fit_bethe`` and ``DichotomizedGaussian.fit``
+    call it, and so does ``moments`` on a small or a dense graph.
+    ``block_gibbs_sweep_`` draws every block anew given the other spins, in place; a block is a
+    set of spins no two of which share an edge. It is the one block-Gibbs sweep of the package:
+    ``BlockSampler``, ``ParallelTemperingSampler`` and ``annealed_importance_sampling`` call it.
+  - |
+    The public calls check their other arguments too, before they compute, and an error says
+    what it found:
+
+    * ``GraphRestrictedBoltzmannMachine.free_energy`` requires a finite ``beta`` that is not
+      negative. Biases of a batch of models require spins that are batched alike.
+    * The samplers require positive integers for ``num_chains``, ``num_samples`` and ``sweeps``,
+      and finite inverse temperatures that are not negative. The inverse temperature of a
+      ``BlockSampler``, ``beta``, is one number: a list, a tuple or a tensor with a dimension
+      raises ``TypeError``. A sampler of your own gets the checks from
+      ``TorchSampler.model_biases``, ``validate_partial_spins`` and ``validate_chains``.
+    * The fits check ``max_iter``, the tolerances, ``sample_chunk`` and the penalties. A penalty
+      that overflows raises.
+    * The evaluation takes ``torch.float32`` or ``torch.float64`` only: half precision gives
+      wrong scores from about 300 spins. It takes at most 4,194,303 spins in ``torch.float32``.
+      A fractional count raises, and ``Evaluator`` has no default ``block_size``.
+      ``blocked_scores`` refuses a tensor of another dtype or device than the reference. Reading
+      ``Evaluator.alpha`` returns a copy: only an assignment changes these kernel weights.
+    * ``kernel_means``, ``KravchukSums``, ``kernel_profiles`` and ``uniform_kernel_mean`` refuse
+      integer dtypes, which would truncate their results.
+    * ``gumbel_spins`` requires ``tau > 0``, finite logits and ``num_samples >= 1``.
+      ``straight_through_spins`` refuses values outside ``[-1, 1]``.
+      ``pseudo_kl_divergence_loss`` checks its three tensors against each other.
+    * ``expectation`` requires two samples per model, and three with ``SquaredMMD``. The
+      baselines refuse a negative ``num_samples``.
+  - |
+    A checkpoint carries its graph. ``state_dict()`` of a ``GraphRestrictedBoltzmannMachine``
+    holds the key ``graph_json``. This ``torch.uint8`` buffer holds the nodes, the edges and the
+    hidden nodes as JSON text, so the state stays all tensors. ``load_state_dict`` compares this
+    record with the model before it copies a bias, and raises ``ValueError`` with the first
+    difference. An edge may be written in either orientation. A checkpoint without the key loads
+    by position with a ``UserWarning``.
+  - |
+    ``GraphIndex.resolve_biases(linear=None, quadratic=None)`` returns the biases of a call,
+    checked: those given, and the module's own for each one left out. A function of your own
+    that calls it accepts a model wherever it accepts a graph with biases.
+  - |
+    ``PseudolikelihoodFit`` carries two signs that the data may not determine the estimate.
+    ``predicted`` marks the spins that their neighbours predict in every row. ``max_abs_bias`` is
+    the largest absolute bias; the frequencies of ``num_samples`` rows can show a bias of at most
+    ``0.5 * log(num_samples)``. The fit without penalties emits a ``RuntimeWarning`` when a spin
+    is predicted or ``max_abs_bias`` exceeds that bound. The signs are hints, not proofs: an
+    estimate can be undetermined without a warning, and determined with one.
+  - |
+    With ``l1 > 0``, ``PseudolikelihoodFit.grad_inf_norm`` is the proximal residual: a
+    first-order optimality measure that is zero exactly at a minimizer of the penalized
+    objective. ``converged`` compares it with ``tolerance_grad``. The ``l1`` penalty shrinks the
+    biases and selects none: the optimizer drives no bias to exactly zero.
+  - |
+    ``PartitionEstimate``, the result of ``annealed_importance_sampling``, holds the fields
+    ``log_partition``, ``log_weights``, ``betas`` and ``log_weight_increments`` and the
+    properties ``standard_error`` and ``effective_sample_size``. ``standard_error`` is the
+    standard error of ``log_partition``, to first order. ``effective_sample_size`` is the number
+    of chains that the estimate rests on, between 1 and ``num_chains``. At a value of a few, do
+    not trust the standard error. Every chain carries an importance weight, an unbiased estimate
+    of the partition function. ``log_weight_increments`` holds what each step between two
+    inverse temperatures added to the logarithm of every weight. Add inverse temperatures where
+    its spread over the chains is large.
+  - |
+    ``ParallelTemperingSampler.round_trips_per_chain`` counts the round trips of every chain, and
+    ``round_trips`` is its mean. A round trip is the journey of a state between the lowest
+    inverse temperature and the model's, there and back. Both counts stay 0 when the model's
+    inverse temperature is the lowest of ``betas``: there is no journey to count.
+  - |
+    ``DimodSampler.num_clipped`` counts the linear and the quadratic biases that the latest call
+    clipped, as a pair. A count above zero says that the samples come from another model than
+    the one given. ``DimodSampler`` accepts a wrapped sampler that offers ``sample_ising`` alone,
+    and converts an answer in the ``BINARY`` variable type to spins.
+  - |
+    ``BlockSampler.generator(device=None)`` returns the random number generator of the sampler
+    for draws on a device, or ``None`` for a sampler without a seed. Every draw of a seeded
+    sampler descends from one generator, seeded at construction. A move to another device
+    starts a new stream derived from it.
+  - |
+    ``GraphRestrictedBoltzmannMachine`` takes ``generator``, a ``torch.Generator`` that draws
+    the random initial quadratic biases. Given one, the constructor leaves PyTorch's global
+    generator untouched. Left out, it draws from the global generator, as in 0.4.0. Anything
+    else, a seed for example, raises ``TypeError``. The package's own random draws follow one
+    rule. A draw that happens once takes ``generator=``: these initial biases, and the
+    ``sample`` of the baselines in ``dwave.plugins.torch.models.baselines``. What runs Markov
+    chains takes ``seed=``: ``BlockSampler`` and ``ParallelTemperingSampler``, which keep a
+    stream of draws across calls and devices, and ``annealed_importance_sampling``.
+  - |
+    ``BlockSampler.sample(sweeps=...)`` sets the number of sweeps of a call. The persistent
+    chains, which the sampler keeps between calls, advance by that many sweeps, and by one when
+    ``sweeps`` is left out. Every sweep of the sampler is at one inverse temperature, its
+    ``beta``, which defaults to 1.
+  - |
+    Calling a sampler passes its keywords on to ``sample``: ``sampler(spins, sweeps=5)`` is
+    ``sampler.sample(spins, sweeps=5)``.
+  - |
+    ``Scores``, the one result of the evaluation, labels what it holds. ``names`` lists the
+    samples and ``kernel_names`` the kernels: the two axes of ``scores`` and
+    ``standard_errors``. ``blocks`` holds the estimate of every block, and ``uniform_blocks`` the
+    reference's own score, its score against the uniform distribution, on the same blocks.
+    ``num_blocks`` and ``block_size`` record the blocking. ``reference_duplicates``,
+    ``sample_duplicates`` and ``cross_duplicates`` are the duplicate rates: the fractions of
+    pairs of rows that are equal, within the reference, within each sample and across the two.
+    A sample's rate far above the reference's points to rows that repeat. A rate across the two
+    far above it points to rows copied from the reference.
+  - |
+    New ``captured_share(result)`` reads a ``Scores`` record on the scale of the reference's own
+    score. It returns ``(share, standard_error)``. The share is 1 for a sample that matches the
+    reference and 0 for one as far from it as the uniform distribution. New
+    ``distance_counts(reference, num_blocks)`` counts the pairs of rows of every block at each
+    Hamming distance: the part of a score that depends on the reference alone. Pass the counts
+    to ``blocked_scores`` as ``counts=`` to score against one reference many times. New
+    ``unchecked_blocked_scores`` is ``blocked_scores`` without its checks, for arguments that
+    the caller has checked. An ``Evaluator`` checks its reference and every sample once, then
+    calls it.
+  - |
+    New in ``dwave.plugins.torch.kernels``: ``unbiased_mmd`` is the unbiased estimate of a
+    squared maximum mean discrepancy (MMD) from three mean kernel values. It is the one place
+    where the package combines them. ``squared_mmd`` and ``squared_mmd_leave_one_out`` evaluate
+    it between spins and a reference at real distances, without checks:
+    ``maximum_mean_discrepancy_loss`` and ``SquaredMMD`` call them. ``kernel_spectrum`` returns
+    the Walsh eigenvalues of a kernel, one per interaction order, the number of spins that a
+    parity multiplies. An eigenvalue is the weight that a squared MMD under the kernel puts on a
+    mismatch at its order. ``validate_alpha`` checks kernel weights, one weight per order.
+  - |
+    ``expectation`` reads the energies of the samples from the ``energy`` method of the graph
+    module. A module that overrides ``energy``, for example with a further term that has a
+    parameter, receives the gradient of every parameter of its energy.
+upgrade:
+  - |
+    Migration from 0.4.0. The table gives every public name of 0.4.0 its spelling now, or says
+    what to write in its place. The rows after a class list its attributes and methods. In the
+    right column, ``spins`` is a floating tensor of ``-1`` and ``+1``.
+
+    .. list-table::
+       :header-rows: 1
+       :widths: 45 55
+
+       * - 0.4.0
+         - Now
+       * - Module ``dwave.plugins.torch.models.boltzmann_machine``
+         - Unchanged path.
+       * - ``GraphRestrictedBoltzmannMachine(nodes, edges, hidden_nodes, linear, quadratic)``
+         - The same arguments, then ``init_beta=0.25`` and ``generator=None``. ``linear`` and
+           ``quadratic`` also take a tensor. A mapping must name every node or every edge.
+       * - ``nodes``, ``edges``, ``hidden_nodes``
+         - Tuples, not lists. ``hidden_nodes`` follows the order of ``nodes``.
+       * - ``linear``, ``quadratic``, ``n_nodes``, ``n_edges``, ``node_to_idx``,
+           ``visible_idx``, ``hidden_idx``
+         - Unchanged.
+       * - ``set_linear(linear)``, ``set_quadratic(quadratic)``
+         - Unchanged for a mapping. Both also take a tensor of every bias.
+       * - ``edge_idx_i``, ``edge_idx_j``
+         - The smaller and the larger node index of every edge. They were the two endpoints in
+           the orientation given.
+       * - ``idx_to_node``
+         - Removed. Write ``model.nodes[idx]``.
+       * - ``theta``
+         - Removed. Write ``torch.cat([model.linear, model.quadratic])``.
+       * - ``forward(x)``
+         - ``forward(spins)``. ``model(spins)`` is ``model.energy(spins)``.
+       * - ``sufficient_statistics(x)``
+         - ``sufficient_statistics(spins)``, the same values. ``moments(spins)`` is their mean
+           over all rows.
+       * - ``interactions(x)``
+         - Removed. Write ``model.sufficient_statistics(spins)[..., model.n_nodes:]``.
+       * - ``quasi_objective(s_observed, s_model, kind=None, ...)``
+         - ``quasi_objective(*, data, samples)``. For ``kind="exact-disc"``, pass the
+           observations as ``data``. For ``kind="sampling"``, pass
+           ``data=DimodSampler(model, sampler).complete(observations)``.
+       * - ``prefactor``, ``linear_range``, ``quadratic_range``, ``sampler`` and
+           ``sample_kwargs`` of ``quasi_objective``
+         - Arguments of ``DimodSampler``, under the same names.
+       * - ``sample(sampler, prefactor=...)``
+         - Removed. Write ``DimodSampler(model, sampler, prefactor=prefactor).sample()``. The
+           argument ``sample_params`` is ``sample_kwargs``. For ``as_tensor=False``, read
+           ``DimodSampler.sample_set`` after the call.
+       * - ``sampleset_to_tensor(sample_set, device=None)``, the method
+         - Removed. Write ``sampleset_to_tensor(model.nodes, sample_set)``, with the function
+           of ``dwave.plugins.torch.samplers``.
+       * - ``to_ising(prefactor, linear_range=None, quadratic_range=None)``
+         - Removed. Write ``to_bqm(model, prefactor=prefactor).to_ising()``, which returns
+           ``(h, J, offset)``. ``to_bqm`` is in ``dwave.plugins.torch.samplers`` and takes the
+           two ranges.
+       * - ``estimate_beta(spins)``
+         - Removed. Write ``float(fit_inverse_temperature(model, spins).beta)``, with the
+           function of ``dwave.plugins.torch.pseudolikelihood``.
+       * - Module ``dwave.plugins.torch.models.discrete_variational_autoencoder``
+         - Removed.
+       * - ``DiscreteVariationalAutoencoder(encoder, decoder, latent_to_discrete=None)``
+         - Removed, with ``encoder``, ``decoder``, ``latent_to_discrete`` and
+           ``forward(x, n_samples=1)``. Copy the class from
+           ``examples/discrete_variational_autoencoder.py``. The default
+           ``latent_to_discrete`` is ``gumbel_spins(logits, num_samples)``.
+       * - Module ``dwave.plugins.torch.models.losses.kl_divergence``
+         - Removed, with the package ``dwave.plugins.torch.models.losses``.
+       * - ``pseudo_kl_divergence_loss(spins, logits, samples, boltzmann_machine)``
+         - ``pseudo_kl_divergence_loss(model, *, spins, logits, samples)`` in
+           ``dwave.plugins.torch.nn.functional``.
+       * - Module ``dwave.plugins.torch.nn.functional``
+         - Unchanged path.
+       * - ``bit2spin_soft(b)``, ``spin2bit_soft(s)``
+         - Removed. Write ``2 * b - 1`` and ``(s + 1) / 2``.
+       * - ``maximum_mean_discrepancy_loss(x, y, kernel)``
+         - ``maximum_mean_discrepancy_loss(spins, reference, *, alpha=None, block_size=None)``.
+           It returns ``dim + 1`` estimates. Entry 0 is the one under the Gaussian kernel, or
+           under the weights ``alpha``.
+       * - Module ``dwave.plugins.torch.nn.modules.ising.ising``
+         - ``dwave.plugins.torch.nn.modules.ising``, a module and no longer a package.
+       * - ``Ising(nodes, edges, sampler, sample_params, beta, statistic=None)``
+         - ``Ising(nodes, edges, statistic=None)``, exported by ``dwave.plugins.torch.nn``.
+       * - ``Ising.forward(linear, quadratic)``
+         - ``forward(linear, quadratic, spins, *inputs)``. Draw ``spins`` first, with
+           ``sample_biases(linear, quadratic)`` of a sampler bound to the layer.
+       * - ``Ising.sampler``, ``set_sampler``, ``sample_params``, ``set_sample_params``
+         - Removed. Bind a sampler to the layer: ``BlockSampler(ising)``, or
+           ``DimodSampler(ising, sampler, sample_kwargs=sample_params)``.
+       * - ``Ising.beta``, ``set_beta``
+         - Removed. Write ``DimodSampler(ising, sampler, prefactor=1 / beta)``.
+       * - ``Ising.estimate_betas(linear_biases, quadratic_biases)``
+         - Removed. Write
+           ``fit_inverse_temperature(ising, spins, linear=linear, quadratic=quadratic).beta``.
+       * - ``Ising.nodes``, ``Ising.edges``
+         - Tuples, not lists.
+       * - ``Ising.num_nodes``, ``Ising.num_edges``
+         - ``n_nodes``, ``n_edges``.
+       * - ``Ising.node_idx_of_edges_1``, ``Ising.node_idx_of_edges_2``
+         - ``edge_idx_i``, ``edge_idx_j``: the smaller and the larger node index of every edge.
+       * - ``IsingExpectation``, with ``forward`` and ``backward``
+         - Removed. ``dwave.plugins.torch.nn.functional.expectation`` returns a statistic of
+           samples with the gradient of its expectation.
+       * - Module ``dwave.plugins.torch.nn.modules.ising.spin_statistic``
+         - Removed. ``Mean`` and ``SquaredMMD`` are in
+           ``dwave.plugins.torch.nn.modules.statistics``.
+       * - ``SpinStatistic(dim_out)``, ``dim_out``
+         - Removed. A statistic is any callable of the set of samples. ``Mean(transform)``
+           averages a transform of every sample.
+       * - ``IdentityStatistic(dim_in)``
+         - ``Mean()``.
+       * - ``IsingStatistic(node_indices, endpoints_1, endpoints_2)``
+         - ``Mean(graph.sufficient_statistics)``, for all nodes and edges of ``graph``.
+       * - Module ``dwave.plugins.torch.nn.modules.kernels``
+         - Removed. The kernels are in ``dwave.plugins.torch.kernels``.
+       * - ``Kernel``, with ``forward(x, y)``; ``GaussianKernel(n_kernels, factor, bandwidth)``
+         - Removed. The losses use the fixed kernels of ``kernel_profiles``, and take the
+           weights ``alpha`` in place of a kernel object.
+       * - Module ``dwave.plugins.torch.nn.modules.linear``
+         - Removed.
+       * - ``Affine(scale, shift)``, ``SkipLinear(din, dout)``, ``LinearBlock(din, dout, p)``,
+           each with ``forward(x)``
+         - Removed. Build them from ``torch.nn``.
+       * - Module ``dwave.plugins.torch.nn.modules.loss``
+         - Unchanged path.
+       * - ``MaximumMeanDiscrepancyLoss(kernel)``
+         - ``MaximumMeanDiscrepancyLoss(alpha=None, block_size=None)``, exported by
+           ``dwave.plugins.torch.nn``.
+       * - ``MaximumMeanDiscrepancyLoss.forward(x, y)``
+         - ``forward(spins, reference)``. It returns ``dim + 1`` estimates.
+       * - Module ``dwave.plugins.torch.nn.modules.utils``
+         - Removed.
+       * - ``store_config(fn)``
+         - Removed, without a replacement.
+       * - Module ``dwave.plugins.torch.samplers.base``
+         - Unchanged path.
+       * - ``TorchSampler(refresh=True)``
+         - ``TorchSampler(model)``, a ``torch.nn.Module``. A subclass implements ``sample`` and
+           ``sample_biases``.
+       * - ``TorchSampler.parameters()``, ``modules()``
+         - Those of ``torch.nn.Module``.
+       * - ``TorchSampler.refresh_parameters(replace=True, clear=True)``
+         - Removed. ``torch.nn.Module`` registers the buffers and the model.
+       * - ``to(...)`` of ``TorchSampler``, ``BlockSampler`` and ``BipartiteGibbsSampler``
+         - ``torch.nn.Module.to``. It moves the sampler and its model in place and returns the
+           sampler, not a copy.
+       * - ``sample(x=None)`` of every sampler
+         - ``sample(spins=None)``.
+       * - Module ``dwave.plugins.torch.samplers.bipartite_sampler``
+         - Removed.
+       * - ``BipartiteGibbsSampler(grbm, num_chains, schedule, initial_states=None, seed=None)``
+         - Removed. Write ``BlockSampler(model, colouring=lambda node: node in hidden, ...)``.
+           ``grbm`` is ``model`` and ``hidden`` is the set of hidden nodes. For ``schedule``,
+           see the row of ``BlockSampler`` below. The other arguments keep their names.
+       * - Module ``dwave.plugins.torch.samplers.block_spin_sampler``
+         - Unchanged path.
+       * - ``BlockSampler(grbm, colouring, num_chains, schedule, ...)``
+         - ``BlockSampler(model, colouring=None, num_chains=1, beta=1.0, ...)``. ``grbm`` is
+           ``model``. ``beta`` is one inverse temperature, that of every sweep. If ``schedule``
+           repeated one value, pass that value as ``beta`` and the number of entries as
+           ``sweeps`` to ``sample``. A ``schedule`` of several inverse temperatures, annealing
+           within a call, has no counterpart: ``ParallelTemperingSampler`` runs several side by
+           side. The other arguments keep their names.
+       * - ``BlockSampler.sample(x=None)``
+         - ``sample(spins=None, *, num_samples=None, sweeps=None)``. ``sweeps`` is the number
+           of sweeps of the call. It is required with ``spins``.
+       * - Module ``dwave.plugins.torch.samplers.dimod_sampler``
+         - Unchanged path. It also holds ``to_bqm`` and ``sampleset_to_tensor``.
+       * - ``DimodSampler(grbm, sampler, prefactor, ...)``
+         - ``DimodSampler(model, sampler, prefactor=1.0, ...)``. ``grbm`` is ``model``. The other
+           arguments keep their names.
+       * - ``DimodSampler.sample(x=None)``
+         - ``sample(spins=None, **sample_kwargs)``. The keywords go to the wrapped sampler for
+           this call.
+       * - ``DimodSampler.sample_set``
+         - Unchanged name. Before the first call it raises ``RuntimeError``, not
+           ``AttributeError``.
+       * - Module ``dwave.plugins.torch.tensor``
+         - Removed.
+       * - ``randspin(size, **kwargs)``
+         - Removed. Write ``2.0 * torch.randint(0, 2, size) - 1.0``, a floating tensor.
+       * - Module ``dwave.plugins.torch.utils``
+         - Deprecated: see the deprecation notes.
+       * - ``sampleset_to_tensor(ordered_vars, sample_set, device=None)``
+         - ``sampleset_to_tensor(ordered_vars, sample_set)`` in ``dwave.plugins.torch.samplers``.
+           Move the result with ``.to(device)``.
+  - |
+    The table does not show these changes of behaviour:
+
+    * Integer and boolean spins raise ``ValueError``: cast them with ``.float()``. In 0.4.0,
+      ``BlockSampler`` converted integer ``initial_states``, and ``randspin`` returned integers.
+    * Bits, the values 0 and 1, raise ``ValueError`` where spins are expected: map bits ``b`` to
+      spins with ``2 * b - 1``. The MMD loss and the ``data`` of ``quasi_objective`` also take
+      soft spins, and still refuse a tensor of only 0s and 1s. In 0.4.0, both took any values.
+    * Biases must be finite floating tensors of one dtype. A model whose training diverged
+      raises ``ValueError`` where it returned ``nan``.
+    * A mapping given to the constructor as ``linear`` or ``quadratic`` must name every node or
+      every edge. In 0.4.0, an edge left out kept its random initial bias. ``set_linear`` and
+      ``set_quadratic`` still update the entries that a mapping names.
+    * A checkpoint carries its graph. Build the model with the nodes, the edges and the hidden
+      nodes of the checkpoint, in their order, before you load it.
+    * ``BlockSampler.sample()`` makes one sweep of the persistent chains, the chains that the
+      sampler keeps between calls. In 0.4.0, it made one sweep per entry of ``schedule``. Pass
+      ``sweeps=`` for more than one.
+    * Conditional sampling restarts chains and needs ``sweeps=``.
+      ``BlockSampler.sample(spins, sweeps=...)`` starts from random spins at the unknown
+      entries and makes its sweeps at the ``beta`` of the sampler. It leaves the persistent
+      chains alone. In 0.4.0, ``sample(x)`` ran the ``schedule`` on the persistent chains. The
+      new ``complete`` and ``sample_biases`` of a ``BlockSampler`` need ``sweeps=`` too.
+    * ``DimodSampler`` raises ``TypeError`` for a keyword that the wrapped sampler does not know,
+      in ``sample_kwargs`` and in every call. The number of samples is the ``num_reads`` of the
+      wrapped sampler.
+    * ``DimodSampler.prefactor`` must be finite and positive, at construction and at every
+      assignment. A clipping range must be a pair ``(low, high)`` with ``low <= high``.
+    * Cast or move a sampler, not its model alone: ``sampler.to(...)`` converts both. A
+      ``BlockSampler`` whose model was cast or moved after the sampler was built raises
+      ``RuntimeError`` at the next ``sample()``. In 0.4.0, the two were moved separately.
+    * The ``Ising`` layer needs at least two samples per model and raises ``ValueError``
+      otherwise. In 0.4.0, one sample per model gave a gradient of ``nan``.
+deprecations:
+  - |
+    ``dwave.plugins.torch.utils`` is deprecated. Import ``to_bqm`` and ``sampleset_to_tensor``
+    from ``dwave.plugins.torch.samplers``. The module re-exports the two functions and emits a
+    ``DeprecationWarning`` on import.
+fixes:
+  - |
+    Loading a checkpoint into a model built from the same nodes in another order raises
+    ``ValueError``. It used to load without an error, with every bias on another node.
+  - |
+    The docstring of ``BlockSampler`` no longer says that the Metropolis update converges at
+    every finite inverse temperature. With zero biases its chains alternate between two states
+    forever. Sample with the Gibbs update, the default.

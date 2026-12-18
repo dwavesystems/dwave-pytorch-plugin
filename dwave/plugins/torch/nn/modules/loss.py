@@ -17,30 +17,32 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from dwave.plugins.torch.kernels import _validate_alpha
+from dwave.plugins.torch.kernels import validate_alpha
 from dwave.plugins.torch.nn.functional import maximum_mean_discrepancy_loss as mmd_loss
 
 __all__ = ["MaximumMeanDiscrepancyLoss"]
 
 
 class MaximumMeanDiscrepancyLoss(nn.Module):
-    """The unbiased squared maximum mean discrepancy (MMD) between two samples of spins, under
+    """The unbiased squared maximum mean discrepancy (MMD) between spins and a reference, under
     every kernel of the battery, as a loss module.
 
     A module wrapper of :func:`~dwave.plugins.torch.nn.functional.maximum_mean_discrepancy_loss`:
     the forward pass returns one estimate per profile, entry 0 the headline kernel (the Gaussian
     kernel, or the alpha row when kernel weights are held) and entry ``k`` the order-``k``
-    kernel, differentiable in both samples, which may be hard or soft spins in ``[-1, 1]``.
-    ``loss(x, y)[0].backward()`` trains on the headline. The kernel weights are a buffer, so they
-    move with :meth:`~torch.nn.Module.to` and are saved in :meth:`~torch.nn.Module.state_dict`.
+    kernel, differentiable in both arguments, which may be spins or soft spins in ``[-1, 1]``.
+    ``loss(spins, reference)[0].backward()`` trains on the headline. The kernel weights are a
+    buffer, so they move with :meth:`~torch.nn.Module.to` and are saved in
+    :meth:`~torch.nn.Module.state_dict`.
 
     Args:
         alpha (torch.Tensor, optional): Kernel weights over orders ``1..dim``, a 1-D tensor of
-            finite nonnegative entries with at least one positive, for example the weights an
-            :class:`~dwave.plugins.torch.evaluation.Evaluator` calibrated. Defaults to ``None``,
+            finite nonnegative entries with at least one positive, for example the weights that
+            :func:`~dwave.plugins.torch.evaluation.calibrate` returns. Defaults to ``None``,
             the Gaussian headline.
         block_size (int, optional): Rows per block of the paired blocked estimate; ``>= 2`` and a
-            divisor of the samples' common row count. Defaults to ``None``, one block.
+            divisor of the common row count of the two arguments. Defaults to ``None``, one
+            block.
 
     Attributes:
         alpha (torch.Tensor | None): The kernel weights, a buffer, or ``None``.
@@ -56,7 +58,7 @@ class MaximumMeanDiscrepancyLoss(nn.Module):
     def __init__(self, alpha: torch.Tensor | None = None, block_size: int | None = None) -> None:
         super().__init__()
         if alpha is not None:
-            _validate_alpha(alpha)
+            validate_alpha(alpha)
             alpha = alpha.clone()
         self.register_buffer("alpha", alpha)
         self.block_size = block_size
@@ -65,15 +67,23 @@ class MaximumMeanDiscrepancyLoss(nn.Module):
         head = "gaussian" if self.alpha is None else f"alpha of {self.alpha.shape[0]} orders"
         return f"headline={head}, block_size={self.block_size}"
 
-    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        """Computes the per-profile MMD estimates between two samples ``x`` and ``y``.
+    def forward(self, spins: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+        """Computes the per-profile MMD estimates between ``spins`` and ``reference``.
 
         Args:
-            x (torch.Tensor): A ``(n_x, dim)`` tensor of hard or soft spins from distribution p.
-            y (torch.Tensor): A ``(n_y, dim)`` tensor of hard or soft spins from distribution q.
+            spins (torch.Tensor): A ``(M, dim)`` tensor of spins or soft spins: the rows under
+                study, such as samples of a model.
+            reference (torch.Tensor): A ``(R, dim)`` tensor of spins or soft spins: the rows
+                they are compared with, such as data.
+
+        Raises:
+            TypeError: If ``spins`` or ``reference`` is not a tensor.
+            ValueError: If an argument or ``block_size`` is not as
+                :func:`~dwave.plugins.torch.nn.functional.maximum_mean_discrepancy_loss`
+                requires. In particular, a tensor that holds only 0s and 1s is refused as bits.
 
         Returns:
             torch.Tensor: A ``(dim + 1,)`` tensor of unbiased squared MMD estimates, entry 0 the
             headline kernel and entry ``k`` the order-``k`` kernel.
         """
-        return mmd_loss(x, y, self.alpha, self.block_size)
+        return mmd_loss(spins, reference, alpha=self.alpha, block_size=self.block_size)

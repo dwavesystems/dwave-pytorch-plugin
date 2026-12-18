@@ -23,9 +23,10 @@ machine with random biases on the grid, binds a ``BlockSampler`` to it and shows
 * The sweeps that a chain needs. Chains that start from random spins advance by one sweep per
   call. Their mean energy after each sweep is compared with the exact mean energy of the model,
   which the enumeration of the 65536 configurations gives.
-* Sampling with observed spins held fixed. The mean of every free spin is compared with its
-  exact value given the observation, after 1 sweep and after 30. The method ``complete`` then
-  fills in the hidden units of a second model, whose hidden units share edges.
+* Sampling with observed spins held fixed. These calls start new chains from random spins and
+  take their number of sweeps as the keyword ``sweeps``. The mean of every free spin is compared
+  with its exact value given the observation, after 1 sweep and after 30. The method
+  ``complete`` then fills in the hidden units of a second model, whose hidden units share edges.
 
 With ``--outdir`` the script draws ``samplers_block_gibbs.png``, the figure of the guide, which
 needs ``matplotlib``. Offline, a few seconds on a CPU::
@@ -73,36 +74,38 @@ def run(num_chains: int = 2000, sweeps: int = 30, seed: int = 0, outdir: str | N
         print(f"  block {k}: " + ", ".join(str(node) for node in block))
 
     # The sweeps that a chain needs: every call advances every chain by one sweep and returns
-    # the states, and the next call continues from them
+    # the chains, and the next call continues from them
     energies = [model.energy(sampler.state).mean().item()]
     for _ in range(sweeps):
         spins = sampler.sample()  # (num_chains, 16)
         energies.append(model.energy(spins).mean().item())
-    stderr = model.energy(spins).std().item() / num_chains ** 0.5
+    standard_error = model.energy(spins).std().item() / num_chains ** 0.5
 
     # The exact mean energy, from every configuration of the 16 spins
-    states = torch.cartesian_prod(*[torch.tensor([-1.0, 1.0])] * model.n_nodes)  # (65536, 16)
+    # Every configuration of the 16 spins, one per row: (65536, 16)
+    configurations = torch.cartesian_prod(*[torch.tensor([-1.0, 1.0])] * model.n_nodes)
     with torch.no_grad():
-        state_energies = model.energy(states).double()
-    probabilities = torch.softmax(-state_energies, 0)
-    exact = float(probabilities @ state_energies)
+        all_energies = model.energy(configurations).double()
+    probabilities = torch.softmax(-all_energies, 0)
+    exact = float(probabilities @ all_energies)
     shown = [k for k in (0, 1, 2, 5, 10, 20, 30) if k <= sweeps]
     print(f"Mean energy of {num_chains} chains after " + ", ".join(str(k) for k in shown)
           + " sweeps from random spins: " + ", ".join(f"{energies[k]:.2f}" for k in shown)
-          + f" (standard error {stderr:.2f})")
-    print(f"Exact mean energy of the model, from its {len(states)} configurations: {exact:.2f}")
+          + f" (standard error {standard_error:.2f})")
+    print(f"Exact mean energy of the model, from its {len(configurations)} configurations: "
+          f"{exact:.2f}")
 
-    # Observed spins held fixed. In `x`, nan marks the spins to sample: here all but the nodes
+    # Observed spins held fixed. In `partial`, nan marks the spins to sample: all but the nodes
     # (0, 0) to (0, 3), the top of the figure, which are observed at +1. The 12 free spins start
-    # at random and are swept through the sampler's schedule, so one sweep is not enough for them
-    x = torch.full((1, model.n_nodes), torch.nan)
-    x[0, :4] = 1.0
-    kept = (states[:, :4] == 1).all(1)
-    exact_means = torch.softmax(-state_energies[kept], 0) @ states[kept].double()  # (16,)
+    # at random and take the sweeps that the call states: adjacent free spins need several
+    partial = torch.full((1, model.n_nodes), torch.nan)
+    partial[0, :4] = 1.0
+    kept = (configurations[:, :4] == 1).all(1)
+    exact_means = torch.softmax(-all_energies[kept], 0) @ configurations[kept].double()  # (16,)
     errors = {}
     for conditional_sweeps in (1, 30):
-        conditional = BlockSampler(model, schedule=[1.0] * conditional_sweeps, seed=seed)
-        filled = conditional.sample(x, num_samples=num_chains)  # (1, num_chains, 16)
+        conditional = BlockSampler(model, seed=seed)
+        filled = conditional.sample(partial, num_samples=num_chains, sweeps=conditional_sweeps)
         errors[conditional_sweeps] = float((filled[0].mean(0) - exact_means)[4:].abs().max())
     # A mean of n spins has a standard error of at most 1 / sqrt(n); the largest of 12 errors
     # is about twice that when the samples follow the conditional distribution
@@ -115,15 +118,16 @@ def run(num_chains: int = 2000, sweeps: int = 30, seed: int = 0, outdir: str | N
     hidden = [(1, 1), (1, 2), (2, 1), (2, 2)]
     torch.manual_seed(seed)  # a new model starts with random quadratic biases
     latent = GraphRestrictedBoltzmannMachine(graph.nodes, graph.edges, hidden_nodes=hidden)
-    latent_sampler = BlockSampler(latent, num_chains=500, schedule=[1.0] * 5, seed=seed)
+    latent_sampler = BlockSampler(latent, num_chains=500, seed=seed)
     observations = spins[:500, latent.visible_idx]  # stand-in data: the 12 visible columns
-    completed = latent_sampler.complete(observations)  # (500, 1, 16)
-    latent.quasi_objective(completed, latent_sampler.sample()).backward()
+    completed = latent_sampler.complete(observations, sweeps=5)  # (500, 1, 16)
+    # The sampler is new, so its chains take 30 sweeps before they stand for the model
+    latent.quasi_objective(data=completed, samples=latent_sampler.sample(sweeps=30)).backward()
     print(f"Completing {tuple(observations.shape)} observations of a model with "
           f"{latent.n_hidden} hidden units that share edges gives {tuple(completed.shape)} spins; "
           f"the objective's gradient has {latent.quadratic.grad.numel()} entries for the edges")
 
-    # One checkpoint holds the chains together with the model's parameters
+    # One checkpoint holds the chains together with the model's parameters and its graph
     print("A checkpoint of the sampler holds: " + ", ".join(latent_sampler.state_dict()))
 
     if outdir is not None:

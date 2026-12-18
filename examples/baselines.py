@@ -11,17 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Moment-matched baselines against a synthetic sample, scored by interaction order.
+"""Moment-matched baselines against synthetic data, scored by interaction order.
 
-The script draws a 12-spin dichotomized Gaussian with zero means (the family of
-``DichotomizedGaussian`` itself), fits every baseline of ``BASELINES`` on one sample, builds the
-*spin-space match* (the sample's spin mean and covariance fed to the family's sampler as if they
+The script draws data from a 12-spin dichotomized Gaussian with zero means (the family of
+``DichotomizedGaussian`` itself), fits every baseline of ``BASELINES`` to them, builds the
+*spin-space match* (the data's spin mean and covariance fed to the family's sampler as if they
 were the latent parameters, a natural but wrong moment match), scores everything with an
-``Evaluator`` against an independent sample, and prints the captured fraction of the data's
-distance from uniform at the Gaussian kernel and at interaction orders 2 and 4. With
-``--outdir`` it also draws the two figures of ``docs/baselines.md``: ``link_function.png`` (the
-family's link function and what each match realizes) and ``captured_by_order.png`` (the captured
-fraction by interaction order).
+``Evaluator`` against a reference drawn independently, and prints the captured share of the
+data's own score (``captured_share``) at the Gaussian kernel and at interaction orders 2 and 4.
+The data's own score is the score of the reference against the uniform distribution, the term
+of the evaluation guide. With ``--outdir`` it also draws the two figures of ``docs/baselines.md``:
+``link_function.png`` (the family's link function and what each match realizes) and
+``captured_by_order.png`` (the captured share by interaction order, with its standard error).
 
 The script then fits the three baselines to data outside that family: noisy copies of four
 patterns of 12 spins, the data of ``examples/restricted_boltzmann_machine.py``. It prints what
@@ -32,37 +33,66 @@ figure of that section, ``models_baselines.png``. The figures need ``matplotlib`
 under a minute on a CPU::
 
     python examples/baselines.py [--outdir docs/media]
+
+After each fit of the dichotomized Gaussian the script reads its record, ``fit_info``. The fit
+to the synthetic data is clean: the model matches every pairwise table. The fit to the
+patterns is not, and it warns: no Gaussian vector has all the pairwise tables of these data, so
+the model moved its correlations by more than sampling noise explains. The script prints the
+warning with the record.
 """
 import argparse
 import math
+import warnings
 
 import torch
 
-from dwave.plugins.torch.evaluation import Evaluator
+from dwave.plugins.torch.evaluation import Evaluator, captured_share
 from dwave.plugins.torch.models import BASELINES
 
+# A fit of the dichotomized Gaussian is clean, and matches every pairwise table of the data,
+# when these four counts of its record are zero (docs/baselines.md, "Diagnostics: fit_info")
+CLEAN_FIT_COUNTS = (
+    "constant_columns", "boundary_pairs", "nonconverged_pairs", "projection_iterations"
+)
 
-def sign_of_gaussian(mean: torch.Tensor, corr: torch.Tensor, n: int) -> torch.Tensor:
-    """``n`` rows of ``sign(mean + L eps)``, ``L L^T = corr``: the family's definition, written out.
+
+def describe_fit(info: dict) -> str:
+    """One line on the record of a fit of the dichotomized Gaussian: clean, or what it counts."""
+    counts = {key: info[key] for key in CLEAN_FIT_COUNTS if info[key]}
+    if not counts:
+        return (
+            "a clean fit, fit_info counts no single-sign column, capped pair or projection "
+            "iteration"
+        )
+    return f"not a clean fit, fit_info counts {counts}"
+
+
+def sign_of_gaussian(mean: torch.Tensor, corr: torch.Tensor, num_samples: int) -> torch.Tensor:
+    """``num_samples`` rows of ``sign(mean + L eps)``, ``L L^T = corr``: the family's definition,
+    written out.
 
     The synthetic truth is drawn this way from known latent parameters, and the spin-space foil
     by feeding it the spin mean and covariance instead.
     """
     chol = torch.linalg.cholesky(corr.double())
-    latent = torch.randn(n, mean.shape[0], dtype=torch.float64) @ chol.mT + mean.double()
+    noise = torch.randn(num_samples, mean.shape[0], dtype=torch.float64)
+    latent = noise @ chol.mT + mean.double()
     return torch.where(latent >= 0, 1.0, -1.0).to(torch.float64)
 
 
 def run(outdir: str | None = None) -> dict:
-    """Fit and score the baselines on a synthetic sample, then fit them to noisy copies of four
+    """Fit and score the baselines on synthetic data, then fit them to noisy copies of four
     patterns; draw the figures when ``outdir`` is given.
 
     Args:
         outdir (str, optional): Directory for the three figures, or ``None`` to print only.
 
     Returns:
-        dict: Per model, the ``scores``/``se`` of ``Evaluator.score`` and the data's own
-        ``uniform``/``uniform_se`` reference.
+        dict: ``"scores"``, the record of ``Evaluator.blocked`` for the three baselines and the
+        spin-space match; ``"share"`` and ``"standard_error"``, their captured shares and the
+        standard errors of these, one row per model and one column per kernel; and
+        ``"own_score"``, the record of ``Evaluator.uniform_score``: the data's own score, that
+        of the reference against the uniform distribution.
     """
     dim, rows, block_size = 12, 32768, 2048
     loadings = torch.randn(dim, 3, dtype=torch.float64) / math.sqrt(3)
@@ -70,43 +100,55 @@ def run(outdir: str | None = None) -> dict:
     scale = covariance.diagonal().sqrt()
     latent_corr = covariance / scale[:, None] / scale[None, :]
     zero = torch.zeros(dim, dtype=torch.float64)
-    x_fit, x_ref = (sign_of_gaussian(zero, latent_corr, rows) for _ in range(2))
-    evaluator = Evaluator(x_ref, block_size=block_size)
+    # The data that the baselines are fitted to, and the reference that their samples are scored
+    # against: two independent draws of the same law
+    data, reference = (sign_of_gaussian(zero, latent_corr, rows) for _ in range(2))
+    evaluator = Evaluator(reference, block_size=block_size)
 
-    draws = {}
+    samples = {}
     for name, make in BASELINES.items():
         model = make(dim)
-        model.fit(x_fit)
-        draws[name] = model.sample(rows)  # float32 spins: the evaluator casts them
+        model.fit(data)
+        samples[name] = model.sample(rows)  # float32 spins: the evaluator casts them
+    gaussian_fit = model.fit_info  # the dichotomized Gaussian, the only baseline with a record
     # The foil: the spin mean and covariance passed off as latent parameters (rho = r)
-    draws["spin-space"] = sign_of_gaussian(x_fit.mean(0), torch.cov(x_fit.mT), rows)
+    samples["spin-space"] = sign_of_gaussian(data.mean(0), torch.cov(data.mT), rows)
 
-    data, data_se = evaluator.uniform_score()
+    # All samples are scored against the same 16 blocks of the reference. The record holds the
+    # scores of every block, and captured_share reads them against the data's own score on the
+    # same blocks, the score of the reference against the uniform distribution: 1 - score / own
+    # score, with its standard error
+    result = evaluator.blocked(samples)
+    # (4, dim + 1) each: a row per model, a column per kernel
+    share, standard_error = captured_share(result)
     print(f"synthetic dichotomized Gaussian, dim={dim}, rows={rows} (zero means): captured")
-    print("fraction of the data's distance from uniform at gaussian / order 2 / order 4")
+    print("share of the data's own score at gaussian / order 2 / order 4")
     print("(1 = all of the data's structure, 0 = none)")
-    results = {}
-    for name, draw in draws.items():
-        scores, se = evaluator.score(draw)
-        results[name] = {"scores": scores, "se": se, "uniform": data, "uniform_se": data_se}
-        captured = [1 - float(scores[k] / data[k]) for k in (0, 2, 4)]
-        print(f"  {name:12s} {captured[0]:6.3f} / {captured[1]:6.3f} / {captured[2]:6.3f}")
+    for name, row in zip(result.names, share):
+        print(f"  {name:12s} {row[0]:6.3f} / {row[2]:6.3f} / {row[4]:6.3f}")
+    # Read the record before trusting the dichotomized row: only a clean fit matches every pair
+    print(f"dichotomized Gaussian: {describe_fit(gaussian_fit)}")
+    # The data's own score, with its standard errors
+    own_score = evaluator.uniform_score()
     if outdir is not None:
-        render_figures(results, outdir)
+        render_figures(result.names, share, standard_error, own_score, outdir)
     # Last, so that the random numbers of the part above are the same with and without it
     run_patterns(outdir)
-    return results
+    return {
+        "scores": result, "share": share, "standard_error": standard_error, "own_score": own_score
+    }
 
 
 def run_patterns(outdir: str | None = None) -> dict:
-    """Fit every baseline to noisy copies of four patterns and print what each one keeps.
+    """Fit every baseline to noisy copies of four patterns and print what each one keeps, then
+    the record of the fit of the dichotomized Gaussian and the warning it raised.
 
     Args:
         outdir (str, optional): Directory for the figure, or ``None`` to print the table only.
 
     Returns:
-        dict: Per baseline, the largest gap between a mean spin of its draws and of the data,
-        the largest gap between a pairwise correlation of its draws and of the data, and the
+        dict: Per baseline, the largest gap between a mean spin of its samples and of the data,
+        the largest gap between a pairwise correlation of its samples and of the data, and the
         mean share of the spins of a drawn row that differ from the nearest pattern; under
         ``"data"``, that share for the data.
     """
@@ -125,9 +167,15 @@ def run_patterns(outdir: str | None = None) -> dict:
     kept = {"data": distance(data)}
     print("\nnoisy copies of four patterns, 12 spins, 4000 rows: largest gap to the data of a")
     print("mean spin / of a pairwise correlation / distance of a row from the nearest pattern")
+    fit_warnings = []
     for name, baseline_class in BASELINES.items():
         baseline = baseline_class(12)  # the number of spins
-        baseline.fit(data)
+        # A fit of the dichotomized Gaussian warns when it could not match the data's pairs:
+        # collect the warnings and print them below, beside the record of the fit
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            baseline.fit(data)
+        fit_warnings += [str(warning.message) for warning in caught]
         samples = baseline.sample(4000, generator=generator)
         correlations[name] = torch.corrcoef(samples.T)
         gap_mean = float((samples.mean(0) - data.mean(0)).abs().max())
@@ -140,21 +188,31 @@ def run_patterns(outdir: str | None = None) -> dict:
     # behind the signs, until the pairwise fits agree with each other. A clean fit shifts nothing
     info = gaussian.fit_info
     largest = float((correlations["data"] - torch.eye(12)).abs().max())
-    print(f"dichotomized Gaussian: the projection ran for {info['projection_iterations']} sweeps "
+    print(f"dichotomized Gaussian: {describe_fit(info)}")
+    print(f"  the projection ran for {info['projection_iterations']} iterations "
           f"and moved a latent correlation by at most {info['projection_max_change']:.3f}; the "
           f"largest correlation of two spins in the data is {largest:.2f}")
+    for message in fit_warnings:
+        print(f"  the fit warned: {message}")
     if outdir is not None:
         render_correlations(correlations, outdir)
     return kept
 
 
-def render_figures(results: dict, outdir: str) -> None:
-    """Draw the two figures of ``docs/baselines.md``: the link function and the captured fractions.
+def render_figures(
+    names: tuple, share: torch.Tensor, standard_error: torch.Tensor, own_score, outdir: str
+) -> None:
+    """Draw the two figures of ``docs/baselines.md``: the link function and the captured shares.
 
     Args:
-        results (dict): Per model, the ``scores``/``se`` and the data's ``uniform``/``uniform_se``
-            reference, as :func:`run` assembles them; the keys ``"dichotomized"`` and
-            ``"spin-space"`` are drawn.
+        names (tuple): The names of the scored models, as :func:`run` assembles them; the models
+            ``"dichotomized"`` and ``"spin-space"`` are drawn.
+        share (torch.Tensor): Their captured shares, one row per model and one column per kernel,
+            the columns from 1 on being the interaction orders.
+        standard_error (torch.Tensor): The standard errors of the shares, in the same layout.
+        own_score: The record of ``Evaluator.uniform_score``: the data's own score, with its
+            standard error. Its entry at order k is the data's weight at that order, the word of
+            the figure.
         outdir (str): Directory to write ``link_function.png`` and ``captured_by_order.png`` into.
     """
     import os
@@ -197,9 +255,12 @@ def render_figures(results: dict, outdir: str) -> None:
     fig.savefig(os.path.join(outdir, "link_function.png"), dpi=140)
     plt.close(fig)
 
-    # Figure 2: captured fraction by order on the synthetic sample
-    ref = results["dichotomized"]  # every result shares the data reference
-    orders = [k for k in range(1, 9) if float(ref["uniform"][k]) >= 3 * float(ref["uniform_se"][k])]
+    # Figure 2: captured share by order on the synthetic data, at the orders where the data's
+    # own score stands three of its standard errors above zero
+    orders = [
+        k for k in range(1, 9)
+        if float(own_score.scores[0, k]) >= 3 * float(own_score.standard_errors[0, k])
+    ]
     fig, ax = plt.subplots(figsize=(7.2, 4.0))
     style(ax)
     series = (("spin-space", orange, "D", "-."), ("dichotomized", violet, "^", "-"))
@@ -208,10 +269,11 @@ def render_figures(results: dict, outdir: str) -> None:
         "dichotomized": "tetrachoric match: DichotomizedGaussian.fit",
     }
     for name, color, marker, linestyle in series:
-        res = results[name]
-        captured = [1 - float(res["scores"][k] / res["uniform"][k]) for k in orders]
-        err = [2 * abs(float(res["se"][k] / res["uniform"][k])) for k in orders]
-        ax.errorbar(orders, captured, yerr=err, color=color, marker=marker, linestyle=linestyle,
+        row = names.index(name)
+        captured = [float(share[row, k]) for k in orders]
+        # The bars are two standard errors of the share
+        bars = [2 * float(standard_error[row, k]) for k in orders]
+        ax.errorbar(orders, captured, yerr=bars, color=color, marker=marker, linestyle=linestyle,
                     linewidth=2, markersize=6, capsize=3, label=labels[name])
     even = [k for k in orders if k % 2 == 0]
     ax.plot(even, [1 - (1 - (2 / math.pi) ** (k / 2)) ** 2 for k in even], color=muted,
@@ -220,8 +282,8 @@ def render_figures(results: dict, outdir: str) -> None:
     ax.set_xticks(orders)
     ax.axhline(1.0, color=grid, linewidth=0.8)
     ax.set_xlabel("interaction order k", color=ink)
-    ax.set_ylabel("captured fraction of the data's order-k weight", color=ink)
-    ax.set_ylim(-0.1, 1.15)
+    ax.set_ylabel("captured share of the data's order-k weight", color=ink)
+    ax.set_ylim(-0.1, 1.3)  # room for the error bar of the highest resolved order
     ax.legend(frameon=False, fontsize=8.5, loc="lower left")
     ax.set_title("Synthetic dichotomized Gaussian, 12 spins, zero means: the resolved orders",
                  color=ink, fontsize=10)
@@ -232,11 +294,11 @@ def render_figures(results: dict, outdir: str) -> None:
 
 
 def render_correlations(correlations: dict, outdir: str) -> None:
-    """Draw ``models_baselines.png``: the pairwise correlations of the pattern data, of draws of
-    independent spins at the data's means and of draws of the dichotomized Gaussian.
+    """Draw ``models_baselines.png``: the pairwise correlations of the pattern data, of samples
+    of independent spins at the data's means and of samples of the dichotomized Gaussian.
 
     Args:
-        correlations (dict): The correlation matrices of the data and of the draws of every
+        correlations (dict): The correlation matrices of the data and of the samples of every
             baseline, as :func:`run_patterns` assembles them; the keys ``"data"``,
             ``"bernoulli"`` and ``"dichotomized"`` are drawn.
         outdir (str): Directory to write the figure into.

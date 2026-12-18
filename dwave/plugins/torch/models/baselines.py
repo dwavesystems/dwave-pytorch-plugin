@@ -16,10 +16,10 @@ interface, weakest first.
 
 A kernel score (see :mod:`dwave.plugins.torch.evaluation`) measures how far a generative model's
 samples sit from the data, but a distance alone cannot say how much of the structure a model
-reproduces was *cheap*: the per-spin means and the pairwise correlations of any sample can be
-matched by a classical model that knows nothing else. The baselines here are fit to an
-``(N, dim)`` matrix of spins, rows whose every entry is ``-1`` or ``+1``, and draw new rows in
-the same convention, so a candidate model is read against progressively stronger moment-matched
+reproduces was *cheap*: the per-spin means and the pairwise correlations of any data can be
+matched by a classical model that knows nothing else. The baselines here are fit to data, an
+``(N, dim)`` tensor of spins whose every entry is ``-1`` or ``+1``, and draw samples in the same
+convention, so a candidate model is read against progressively stronger moment-matched
 surrogates: how much of the data's structure survives once the per-spin means are matched, and
 how much once the pairwise tables are matched too. Weakest first:
 
@@ -27,27 +27,34 @@ how much once the pairwise tables are matched too. Weakest first:
 * :class:`IndependentBernoulli`: independent spins at the data's per-spin means (the order-1
   moments).
 * :class:`DichotomizedGaussian`: the signs of a latent multivariate normal ``X ~ N(mu, R)``
-  with ``R`` a correlation matrix, matched exactly to the data's means and pairwise ``2x2``
-  tables (the order-1 and order-2 moments): ``mu_i = Phi^-1(p_i)`` from the smoothed
-  frequencies of ``+1``, and per pair the latent correlation ``rho_ij`` that reproduces the
-  smoothed table, ``Phi_2(mu_i, mu_j; rho_ij) = p_ij``, Pearson's *tetrachoric correlation*,
-  with ``Phi`` the standard normal distribution function and ``Phi_2`` its bivariate
-  counterpart; the pairwise solutions are then projected onto the nearest correlation matrix.
+  with ``R`` a correlation matrix, matched to the data's means and, in a clean fit, to its
+  pairwise ``2x2`` tables (the order-1 and order-2 moments): ``mu_i = Phi^-1(p_i)`` from the
+  smoothed frequencies of ``+1``, and per pair the latent correlation ``rho_ij`` that
+  reproduces the smoothed table, ``Phi_2(mu_i, mu_j; rho_ij) = p_ij``, Pearson's *tetrachoric
+  correlation*, with ``Phi`` the standard normal distribution function and ``Phi_2`` its
+  bivariate counterpart. The pairwise solutions are then projected onto the nearest correlation
+  matrix. When they do not already form one, the projection moves them, and the tables are
+  matched only approximately.
 
 :class:`Baseline` is the structural interface (a :class:`typing.Protocol`) the three share, and
 :data:`BASELINES` maps a short name to each constructor, weakest first.
 
-Conventions: spins are ``+-1``, and a latent value of exactly zero maps to ``+1``
-(``sign(0) = +1``); ``fit`` accepts a floating-point or integer ``(N, dim)`` spin matrix and
-raises :class:`ValueError` on any other shape or on an entry that is not ``+-1``;
-``sample(n, generator=None)`` returns ``float32`` spins of shape ``(n, dim)`` on the model's
-device and accepts an optional :class:`torch.Generator`. The derivation of the tetrachoric
-match, its figures and the references are in ``docs/baselines.md``.
+Conventions: spins are ``+-1`` in a tensor of a floating dtype, as
+:func:`~dwave.plugins.torch.spins.validate_spins` checks, and a latent value of exactly zero
+maps to ``+1`` (``sign(0) = +1``). ``fit(spins)`` takes the data, an ``(N, dim)`` tensor of
+spins with at least one row. It raises :class:`TypeError` when given anything but a tensor and
+:class:`ValueError` on any other shape, on an integer or boolean dtype and on an entry that is
+not ``+-1``. ``sample(num_samples, generator=None)`` returns ``float32`` spins of shape
+``(num_samples, dim)`` on the model's device, accepts an optional :class:`torch.Generator` and
+raises :class:`ValueError` on a negative ``num_samples``. A model is created on torch's default
+device and moves with ``.to(device)``. The derivation of the tetrachoric match, its figures and
+the references are in ``docs/baselines.md``.
 """
 
 from __future__ import annotations
 
 import math
+import operator
 import warnings
 from collections.abc import Callable
 from typing import Protocol
@@ -58,6 +65,9 @@ from torch import nn
 from torch.special import ndtr as _normal_cdf
 from torch.special import ndtri as _normal_icdf
 
+from dwave.plugins.torch import functional
+from dwave.plugins.torch.spins import validate_spins
+
 __all__ = [
     "BASELINES",
     "Baseline",
@@ -67,14 +77,42 @@ __all__ = [
 ]
 
 
-def _check_fit_input(x: torch.Tensor, dim: int) -> None:
-    """Raise :class:`ValueError` unless ``x`` is a non-empty ``(N, dim)`` matrix of ``+-1`` spins."""
-    if x.ndim != 2 or x.shape[1] != dim:
-        raise ValueError(f"expected an (N, {dim}) spin matrix, got shape {tuple(x.shape)}")
-    if x.shape[0] < 1:
-        raise ValueError("the spin matrix has no rows")
-    if not bool((x.abs() == 1).all()):
-        raise ValueError("expected a spin matrix: every entry must be -1 or +1")
+def _check_dim(dim: int) -> int:
+    """The number of spins per row as an ``int``; raise unless it is a positive integer."""
+    try:
+        dim = operator.index(dim)
+    except TypeError:
+        raise TypeError(f"dim must be an int, got {type(dim).__name__}.") from None
+    if dim < 1:
+        raise ValueError(f"dim must be positive, got {dim}")
+    return dim
+
+
+def _check_count(num_samples: int) -> int:
+    """The number of rows to draw as an ``int``; raise unless it is an integer of at least zero."""
+    try:
+        num_samples = operator.index(num_samples)
+    except TypeError:
+        raise TypeError(
+            f"num_samples must be an int, got {type(num_samples).__name__}."
+        ) from None
+    if num_samples < 0:
+        raise ValueError(
+            f"num_samples must be a number of rows, zero or more, got {num_samples}."
+        )
+    return num_samples
+
+
+def _check_fit_input(spins: torch.Tensor, dim: int) -> None:
+    """Raise unless ``spins`` is an ``(N, dim)`` tensor of spins with at least one row.
+
+    The dtype, the shape and the values are checked by
+    :func:`~dwave.plugins.torch.spins.validate_spins`: a floating tensor of two dimensions with
+    ``dim`` columns whose every entry is ``-1`` or ``+1``.
+    """
+    validate_spins(spins, "spins", dim=dim, ndim=2)
+    if spins.shape[0] < 1:
+        raise ValueError(f"spins must hold at least one row, got shape {tuple(spins.shape)}.")
 
 
 def _nearest_semidefinite(matrix: torch.Tensor, floor: float) -> torch.Tensor:
@@ -102,8 +140,8 @@ def _nearest_correlation(
     so the iteration converges to the nearest point of the intersection in the Frobenius norm and
     not to an arbitrary one. The loop stops at Higham's relative-change criterion (the largest
     of the relative changes of the two iterates and of their gap, all in the Frobenius norm) at
-    or below ``tol``, or after ``max_iterations`` sweeps. A ``corr`` whose symmetrized,
-    unit-diagonal form already meets the eigenvalue floor is returned after zero sweeps.
+    or below ``tol``, or after ``max_iterations`` iterations. A ``corr`` whose symmetrized,
+    unit-diagonal form already meets the eigenvalue floor is returned after zero iterations.
 
     Args:
         corr (torch.Tensor): A square matrix, typically the raw pairwise estimate, which need not
@@ -112,15 +150,15 @@ def _nearest_correlation(
         min_eigenvalue (float): Floor on the eigenvalues of the result; a strictly positive floor
             makes the result positive definite, so a Cholesky factorization of it succeeds.
         tol (float): Tolerance of the relative-change stopping criterion.
-        max_iterations (int): Cap on the number of sweeps, at least one; the caller compares the
-            returned count against it to detect an early stop.
+        max_iterations (int): Cap on the number of iterations, at least one; the caller compares
+            the returned count against it to detect an early stop.
 
     Returns:
         tuple[torch.Tensor, int, float]: The final iterate passed once more through
         :func:`_feasible_correlation`, so it is a valid correlation matrix (symmetric, unit
-        diagonal, positive definite) even when the loop stopped at the cap; the number of sweeps
-        taken, ``0`` when no projection was needed; and the last value of the stopping criterion,
-        ``0.0`` when no projection was needed.
+        diagonal, positive definite) even when the loop stopped at the cap; the number of
+        iterations taken, ``0`` when no projection was needed; and the last value of the
+        stopping criterion, ``0.0`` when no projection was needed.
     """
     y = 0.5 * (corr + corr.mT)
     ones = torch.ones_like(y.diagonal())
@@ -353,7 +391,7 @@ class _BivariateNormal:
             rho[remaining_index] = torch.where(valid_newton, newton, midpoint)
 
             # ... or stop when the bracket narrows below 1e-10 in rho: five orders below the
-            # resolution 1 / sqrt(N) of any sample under 1e10 rows.
+            # resolution 1 / sqrt(N) of any data under 1e10 rows.
             narrow = (new_upper - new_lower) <= 1e-10
             narrow_index = remaining_index[narrow]
             rho[narrow_index] = midpoint[narrow]
@@ -376,49 +414,65 @@ class UniformBernoulli(nn.Module):
 
     Every row is ``dim`` independent spins, each ``+1`` with probability one half, so the model
     has no parameters and :meth:`fit` only validates its input. A stronger baseline read against
-    this one shows how much of a sample set's structure it captured at all.
+    this one shows how much of the data's structure it captured at all.
 
     Args:
-        dim (int): Number of spins per row.
+        dim (int): Number of spins per row; must be positive.
 
     Attributes:
         anchor (torch.Tensor): A zero-size buffer, so that ``.to(device)`` moves the model and
             :meth:`sample` follows it.
+
+    Raises:
+        TypeError: If ``dim`` is not an integer.
+        ValueError: If ``dim`` is not positive.
     """
 
     anchor: torch.Tensor
 
     def __init__(self, dim: int) -> None:
         super().__init__()
-        self.dim = int(dim)
+        self.dim = _check_dim(dim)
         self.register_buffer("anchor", torch.zeros(0))
 
     def extra_repr(self) -> str:
         return f"dim={self.dim}"
 
-    def fit(self, x: torch.Tensor) -> None:
-        """Validate ``x`` as an ``(N, dim)`` spin matrix; the model has nothing to learn from it.
+    def fit(self, spins: torch.Tensor) -> None:
+        """Validate ``spins`` as data, an ``(N, dim)`` tensor of spins; the model has nothing to
+        learn from them.
 
         Args:
-            x (torch.Tensor): Spin matrix with every entry ``+-1``, shape ``(N, dim)``.
+            spins (torch.Tensor): The data, of shape ``(N, dim)`` in a floating dtype, with
+                every entry ``+-1``.
 
         Raises:
-            ValueError: If ``x`` is not a non-empty ``(N, dim)`` matrix of ``+-1`` entries.
+            TypeError: If ``spins`` is not a tensor.
+            ValueError: If ``spins`` is not a non-empty ``(N, dim)`` tensor of ``+-1`` entries
+                in a floating dtype.
         """
-        _check_fit_input(x, self.dim)
+        _check_fit_input(spins, self.dim)
 
-    def sample(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
-        """Draw ``n`` rows of independent fair spins.
+    def sample(self, num_samples: int, generator: torch.Generator | None = None) -> torch.Tensor:
+        """Draw ``num_samples`` rows of independent fair spins.
 
         Args:
-            n (int): Number of rows.
+            num_samples (int): Number of rows, zero or more.
             generator (torch.Generator, optional): Random-number generator for the draw.
                 Defaults to ``None``, torch's global one.
 
+        Raises:
+            TypeError: If ``num_samples`` is not an integer.
+            ValueError: If ``num_samples`` is negative.
+
         Returns:
-            torch.Tensor: ``float32`` spins of shape ``(n, dim)`` on the model's device.
+            torch.Tensor: ``float32`` spins of shape ``(num_samples, dim)`` on the model's
+            device.
         """
-        bits = torch.randint(0, 2, (n, self.dim), generator=generator, device=self.anchor.device)
+        num_samples = _check_count(num_samples)
+        bits = torch.randint(
+            0, 2, (num_samples, self.dim), generator=generator, device=self.anchor.device
+        )
         return bits.to(torch.float32) * 2 - 1
 
 
@@ -427,60 +481,75 @@ class IndependentBernoulli(nn.Module):
 
     Spin ``i`` is ``+1`` with probability ``p_i`` independently of the others, and :meth:`fit`
     sets ``p_i = (1 + m_i) / 2`` from the data's spin mean ``m_i``, the per-spin frequency of
-    ``+1`` (the *magnetization* in physics vocabulary). A sample set whose structure lies in the
-    means alone is captured here in full; whatever is left is interaction between spins.
+    ``+1`` (the *magnetization* in physics vocabulary). Data whose structure lies in the means
+    alone are captured here in full; whatever is left is interaction between spins. Before
+    :meth:`fit`, every ``p_i`` is one half: an unfitted baseline is the uniform one,
+    :class:`UniformBernoulli`.
 
     Args:
-        dim (int): Number of spins per row.
+        dim (int): Number of spins per row; must be positive.
 
     Attributes:
-        p (torch.nn.Parameter): The ``(dim,)`` probabilities of ``+1``, initialized uniformly at
-            random and overwritten by :meth:`fit`. A parameter only so that it moves and persists
-            with the module; nothing trains it.
+        p (torch.Tensor): The ``(dim,)`` probabilities of ``+1``, a buffer: one half before
+            :meth:`fit`, which overwrites them. The model has no trainable parameter.
+
+    Raises:
+        TypeError: If ``dim`` is not an integer.
+        ValueError: If ``dim`` is not positive.
     """
+
+    p: torch.Tensor
 
     def __init__(self, dim: int) -> None:
         super().__init__()
-        self.dim = int(dim)
-        self.p = nn.Parameter(torch.rand(dim))
+        self.dim = _check_dim(dim)
+        self.register_buffer("p", torch.full((self.dim,), 0.5))
 
     def extra_repr(self) -> str:
         return f"dim={self.dim}"
 
-    def fit(self, x: torch.Tensor) -> None:
-        """Set every ``p_i`` to the frequency of ``+1`` in column ``i`` of ``x``.
+    def fit(self, spins: torch.Tensor) -> None:
+        """Set every ``p_i`` to the frequency of ``+1`` in column ``i`` of the data.
 
         Args:
-            x (torch.Tensor): Spin matrix with every entry ``+-1``, shape ``(N, dim)``.
+            spins (torch.Tensor): The data, of shape ``(N, dim)`` in a floating dtype, with
+                every entry ``+-1``.
 
         Raises:
-            ValueError: If ``x`` is not a non-empty ``(N, dim)`` matrix of ``+-1`` entries.
+            TypeError: If ``spins`` is not a tensor.
+            ValueError: If ``spins`` is not a non-empty ``(N, dim)`` tensor of ``+-1`` entries
+                in a floating dtype.
         """
-        _check_fit_input(x, self.dim)
-        # Column sums of +-1 entries are integers, exact in float64 at any N; no full-size copy.
-        mean = x.sum(dim=0, dtype=torch.float64) / x.shape[0]
-        self.p.data[:] = (1.0 + mean) / 2.0
+        _check_fit_input(spins, self.dim)
+        with torch.no_grad():
+            # Column sums of +-1 entries are integers, exact in float64 at any N; no full-size
+            # copy.
+            mean = spins.sum(dim=0, dtype=torch.float64) / spins.shape[0]
+            self.p.copy_((1.0 + mean) / 2.0)
 
-    def sample(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
-        """Draw ``n`` rows of independent spins at the fitted probabilities.
+    def sample(self, num_samples: int, generator: torch.Generator | None = None) -> torch.Tensor:
+        """Draw ``num_samples`` rows of independent spins at the fitted probabilities.
 
         Args:
-            n (int): Number of rows.
+            num_samples (int): Number of rows, zero or more.
             generator (torch.Generator, optional): Random-number generator for the draw.
                 Defaults to ``None``, torch's global one.
 
+        Raises:
+            TypeError: If ``num_samples`` is not an integer.
+            ValueError: If ``num_samples`` is negative.
+
         Returns:
-            torch.Tensor: ``float32`` spins of shape ``(n, dim)`` on the device of ``p``,
-            detached from autograd.
+            torch.Tensor: ``float32`` spins of shape ``(num_samples, dim)`` on the device of
+            ``p``.
         """
-        # Detached: ``p`` is a Parameter only so that it moves and persists with the module, and a
-        # draw through it would otherwise carry a (zero-gradient) autograd graph.
-        pp = self.p.detach().unsqueeze(0).expand(n, -1)
-        return (2.0 * pp.bernoulli(generator=generator) - 1.0).to(torch.float32)
+        num_samples = _check_count(num_samples)
+        probabilities = self.p.unsqueeze(0).expand(num_samples, -1)
+        return (2.0 * probabilities.bernoulli(generator=generator) - 1.0).to(torch.float32)
 
 
 class DichotomizedGaussian(nn.Module):
-    """Signs of a latent multivariate normal, matched exactly to the means and pairwise tables.
+    """Signs of a latent multivariate normal, fitted to the means and pairwise tables of data.
 
     The model draws ``X ~ N(mu, R)`` with ``R`` a correlation matrix and emits ``s = sign(X)``
     (``sign(0) = +1``): the *dichotomized Gaussian* (Emrich and Piedmonte 1991; Macke et al.
@@ -489,12 +558,13 @@ class DichotomizedGaussian(nn.Module):
 
         P(s_i = +1) = Phi(mu_i),      P(s_i = +1, s_j = +1) = Phi_2(mu_i, mu_j; rho_ij),
 
-    so :meth:`fit` matches the data's per-spin frequencies of ``+1`` and its pairwise ``2x2``
-    tables exactly (the order-1 and order-2 moments): ``mu_i = Phi^-1(p_i)``, and ``rho_ij``
-    solved per pair from ``Phi_2(mu_i, mu_j; rho_ij) = p_ij``, Pearson's *tetrachoric
-    correlation*, the latent correlation a ``2x2`` table implies under a bivariate normal, by a
-    vectorized safeguarded Newton solve. At zero means this is the closed form ``rho = sin(pi r /
-    2)`` for a spin correlation ``r``, the inverse of Sheppard's ``r = (2 / pi) arcsin(rho)``.
+    so :meth:`fit` solves for the parameters that reproduce the data's per-spin frequencies of
+    ``+1`` and its pairwise ``2x2`` tables (the order-1 and order-2 moments), both smoothed:
+    ``mu_i = Phi^-1(p_i)``, and ``rho_ij`` solved per pair from ``Phi_2(mu_i, mu_j; rho_ij) =
+    p_ij``, Pearson's *tetrachoric correlation*, the latent correlation a ``2x2`` table implies
+    under a bivariate normal, by a vectorized safeguarded Newton solve. At zero means this is
+    the closed form ``rho = sin(pi r / 2)`` for a spin correlation ``r``, the inverse of
+    Sheppard's ``r = (2 / pi) arcsin(rho)``.
     Every margin and table is smoothed with a pseudo-count of ``1/4`` per cell (margins ``(n_i +
     1/2) / (N + 1)``, the Jeffreys prior of each binomial margin, and joint cells ``(n_ij + 1/4)
     / (N + 1)``), so a table with an empty cell still inverts, and the four smoothed cells of a
@@ -504,10 +574,17 @@ class DichotomizedGaussian(nn.Module):
     before it is stored. Nothing above order two is fitted: the higher-order structure is
     whatever the Gaussian family implies.
 
+    The fitted model always reproduces the smoothed frequencies. It reproduces the smoothed
+    tables only in a *clean* fit, one whose :attr:`fit_info` counts no single-sign column, no
+    pair at the correlation cap or unsolved, and no projection iteration. A projection that runs
+    moves the latent correlations, and with them the tables: :meth:`fit` warns when it moves
+    one by more than the sampling error of a pairwise solution.
+
+    The model is created on torch's default device, like every module; ``.to(device)`` moves
+    it, and :meth:`fit` and :meth:`sample` then compute there.
+
     Args:
         dim (int): Number of spins per row; must be positive.
-        device (torch.device | str, optional): Device of the parameters. Defaults to ``None``,
-            torch's current default device.
 
     Attributes:
         mu (torch.Tensor): The ``(dim,)`` float64 latent means, a buffer; zeros before
@@ -525,19 +602,18 @@ class DichotomizedGaussian(nn.Module):
             made to the raw pairwise solutions).
 
     Raises:
+        TypeError: If ``dim`` is not an integer.
         ValueError: If ``dim`` is not positive.
     """
 
     mu: torch.Tensor
     corr: torch.Tensor
 
-    def __init__(self, dim: int, device: torch.device | str | None = None) -> None:
+    def __init__(self, dim: int) -> None:
         super().__init__()
-        if dim < 1:
-            raise ValueError(f"dim must be positive, got {dim}")
-        self.dim = int(dim)
-        self.register_buffer("mu", torch.zeros(dim, dtype=torch.float64, device=device))
-        self.register_buffer("corr", torch.eye(dim, dtype=torch.float64, device=device))
+        self.dim = _check_dim(dim)
+        self.register_buffer("mu", torch.zeros(self.dim, dtype=torch.float64))
+        self.register_buffer("corr", torch.eye(self.dim, dtype=torch.float64))
         self.fit_info: dict[str, float | int] = {}
         # The Cholesky factor of ``corr`` that the last draw used, with the matrix it factorizes
         self._factorized: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -545,33 +621,43 @@ class DichotomizedGaussian(nn.Module):
     def extra_repr(self) -> str:
         return f"dim={self.dim}"
 
-    def fit(self, x: torch.Tensor) -> None:
-        """Match ``mu`` and ``corr`` to the spin means and pairwise tables of ``x``.
+    def fit(self, spins: torch.Tensor) -> None:
+        """Fit ``mu`` and ``corr`` to the spin means and pairwise tables of the data.
 
         Estimates the latent means and the raw tetrachoric correlations (:meth:`_estimate`),
         projects the raw matrix onto the nearest correlation matrix with eigenvalue floor
-        ``1e-4`` (relative tolerance ``1e-8``, at most 2000 sweeps), stores both, and records
-        the diagnostics in :attr:`fit_info`.
+        ``1e-4`` (relative tolerance ``1e-8``, at most 2000 iterations), stores both, and records
+        the diagnostics in :attr:`fit_info`. A projection that runs changes the pairwise tables
+        of the model. Its largest move of a latent correlation, ``projection_max_change``, is
+        held against ``(pi / 2) / sqrt(N)``, the standard error of one pairwise solution for
+        balanced, uncorrelated spins: a larger move is more than the sampling noise of one pair
+        explains, and the fit warns. The cause need not be structure in the data: with four
+        rows per spin or fewer, the noise of many pairs together moved a correlation that far
+        in our runs (``docs/baselines.md``, *Pairwise solutions need not fit together*).
 
         Args:
-            x (torch.Tensor): Spin matrix with every entry ``+-1``, shape ``(N, dim)``, in any
-                floating-point or integer dtype and on any device; rows are moved to the model's
+            spins (torch.Tensor): The data, of shape ``(N, dim)`` with every entry ``+-1``, in
+                any floating dtype and on any device. Rows are converted to the dtype of ``mu``
+                (float64 as constructed), which is exact for ``+-1``, and moved to the model's
                 device in batches.
 
         Raises:
-            ValueError: If ``x`` is not a non-empty ``(N, dim)`` matrix of ``+-1`` entries.
+            TypeError: If ``spins`` is not a tensor.
+            ValueError: If ``spins`` is not a non-empty ``(N, dim)`` tensor of ``+-1`` entries
+                in a floating dtype.
 
         Warns:
             RuntimeWarning: If a column holds a single sign (its correlations are left at zero),
-                if a pair's inversion was clamped at the correlation cap or did not converge, or
-                if the projection stopped at its sweep cap short of the tolerance; each case is
-                also counted in :attr:`fit_info`.
+                if a pair's inversion was clamped at the correlation cap or did not converge, if
+                the projection stopped at its cap of iterations short of the tolerance, or if it
+                moved a latent correlation by more than ``(pi / 2) / sqrt(N)``. :attr:`fit_info`
+                records each case, and also the moves that are too small to warn.
         """
-        _check_fit_input(x, self.dim)
+        _check_fit_input(spins, self.dim)
         # A block, not the decorator: a decorator would put a frame of torch between the caller
         # and this method, and the warnings below would be attributed to torch
         with torch.no_grad():
-            mean, raw_correlation, diagnostics = self._estimate(x)
+            mean, raw_correlation, diagnostics = self._estimate(spins)
             # The pairwise solutions need not form a positive definite matrix, which a
             # multivariate normal requires: not every pairwise structure a binary distribution
             # can carry is the image of a correlation matrix under the family's link.
@@ -588,6 +674,19 @@ class DichotomizedGaussian(nn.Module):
                 RuntimeWarning,
                 stacklevel=2,
             )
+        # The standard error of one pairwise solution for balanced, uncorrelated spins
+        # (docs/baselines.md, Limitations): a move beyond it changes a pairwise table by more
+        # than sampling noise explains
+        noise = (math.pi / 2) / math.sqrt(spins.shape[0])
+        if change > noise:
+            warnings.warn(
+                f"the correlation projection moved a latent correlation by {change:.3g}, more "
+                f"than the sampling error of one pairwise solution, (pi/2)/sqrt(N) = {noise:.3g} "
+                f"at N = {spins.shape[0]} rows: the model does not match every pairwise table of "
+                "the data (fit_info['projection_max_change'] carries the move)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         diagnostics["projection_iterations"] = iterations
         diagnostics["projection_residual"] = residual
         diagnostics["projection_max_change"] = change
@@ -595,29 +694,36 @@ class DichotomizedGaussian(nn.Module):
         self.corr.copy_(correlation)
         self.fit_info = diagnostics
 
-    def sample(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
-        """Draw ``n`` rows of ``sign(mu + L eps)`` with ``L L^T = corr`` and ``eps ~ N(0, I)``.
+    def sample(self, num_samples: int, generator: torch.Generator | None = None) -> torch.Tensor:
+        """Draw ``num_samples`` rows of ``sign(mu + L eps)``, with ``L L^T = corr`` and ``eps ~
+        N(0, I)``.
 
         The Cholesky factor ``L`` is computed at the first draw and kept for as long as ``corr``
         does not change, so drawing repeatedly, as a prior does at every step of a training
         loop, factorizes once.
 
         Args:
-            n (int): Number of rows.
+            num_samples (int): Number of rows, zero or more.
             generator (torch.Generator, optional): Random-number generator for ``eps``.
                 Defaults to ``None``, torch's global one.
 
         Raises:
+            TypeError: If ``num_samples`` is not an integer.
+            ValueError: If ``num_samples`` is negative.
             RuntimeError: If ``corr`` is not positive definite (torch's Cholesky failure); a
                 fitted matrix always is, by the projection's eigenvalue floor.
 
         Returns:
-            torch.Tensor: ``float32`` spins of shape ``(n, dim)`` on the model's device; a latent
-            value of exactly zero maps to ``+1``.
+            torch.Tensor: ``float32`` spins of shape ``(num_samples, dim)`` on the model's
+            device; a latent value of exactly zero maps to ``+1``.
         """
+        num_samples = _check_count(num_samples)
         chol = self._cholesky()
         eps = torch.randn(
-            (n, self.dim), dtype=self.corr.dtype, device=self.corr.device, generator=generator
+            (num_samples, self.dim),
+            dtype=self.corr.dtype,
+            device=self.corr.device,
+            generator=generator,
         )
         latent = eps @ chol.mT + self.mu
         return torch.where(latent >= 0, 1.0, -1.0).to(torch.float32)
@@ -637,39 +743,29 @@ class DichotomizedGaussian(nn.Module):
             self._factorized = cached
         return cached[1]
 
-    def _sign_statistics(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Column sums and the Gram matrix of ``x``, accumulated over row batches.
+    def _sign_statistics(self, spins: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Column sums and the Gram matrix of ``spins``, accumulated over chunks of rows by
+        :func:`~dwave.plugins.torch.functional.column_sums_and_gram`.
 
         These two statistics determine every ``2x2`` table: the count of ``(+1, +1)`` rows of a
         pair is ``n_ij = (N + sum_r s_ri + sum_r s_rj + sum_r s_ri s_rj) / 4``. Rows are moved to
-        the device and dtype of ``mu`` 4096 at a time, so ``x`` may live elsewhere or in another
-        dtype.
+        the device and dtype of ``mu`` 4096 at a time, so ``spins`` may live elsewhere or in
+        another floating dtype. A chunk is rows x dim values in that dtype, 0.3 GiB at ten
+        thousand spins in float64, and the speed of the pass does not depend on the chunk.
 
         Args:
-            x (torch.Tensor): Spin matrix of shape ``(N, dim)``.
+            spins (torch.Tensor): The data, of shape ``(N, dim)``.
 
         Returns:
             tuple[torch.Tensor, torch.Tensor]: The ``(dim,)`` column sums and the ``(dim, dim)``
-            Gram matrix ``x^T x``, both in the dtype of ``mu`` (float64 as constructed).
+            Gram matrix ``spins^T spins``, both in the dtype of ``mu`` (float64 as constructed).
         """
-        n, dim = x.shape
-        column_sum = torch.zeros(dim, dtype=self.mu.dtype, device=self.mu.device)
-        gram = torch.zeros((dim, dim), dtype=self.mu.dtype, device=self.mu.device)
-        # Batches of 4096 rows: the pass moves rows x dim float64 values at a time, 0.3 GiB at
-        # ten thousand spins, and its speed does not depend on the batch.
-        batch = 4096
-        for start in range(0, n, batch):
-            chunk = x[start : start + batch].to(
-                device=self.mu.device, dtype=self.mu.dtype, non_blocking=True
-            )
-            column_sum.add_(chunk.sum(dim=0))
-            gram.addmm_(chunk.mT, chunk)
-        return column_sum, gram
+        return functional.column_sums_and_gram(spins, dtype=self.mu.dtype, device=self.mu.device)
 
     def _estimate(
-        self, x: torch.Tensor
+        self, spins: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float | int]]:
-        """Latent means and the raw, unprojected tetrachoric correlation matrix of ``x``.
+        """Latent means and the raw, unprojected tetrachoric correlation matrix of ``spins``.
 
         From the column sums and the Gram matrix, every margin and ``2x2`` table is smoothed
         with the ``1/4``-per-cell pseudo-count; the means are ``Phi^-1`` of the smoothed
@@ -679,7 +775,7 @@ class DichotomizedGaussian(nn.Module):
         involving it is left at zero, with a warning.
 
         Args:
-            x (torch.Tensor): Spin matrix of shape ``(N, dim)``, already validated.
+            spins (torch.Tensor): The data, of shape ``(N, dim)``, already validated.
 
         Returns:
             tuple[torch.Tensor, torch.Tensor, dict[str, float | int]]: The ``(dim,)`` latent
@@ -692,27 +788,27 @@ class DichotomizedGaussian(nn.Module):
             RuntimeWarning: On degenerate columns, and when any pair was clamped at the
                 correlation cap or did not converge.
         """
-        n, dim = x.shape
+        num_rows, dim = spins.shape
         device, dtype = self.mu.device, self.mu.dtype
-        column_sum, gram = self._sign_statistics(x)
+        column_sum, gram = self._sign_statistics(spins)
         solve_dtype = torch.float64
-        positive_count = 0.5 * (float(n) + column_sum.to(dtype=solve_dtype))
+        positive_count = 0.5 * (float(num_rows) + column_sum.to(dtype=solve_dtype))
         # Smoothing of every 2x2 table: a pseudo-count of 1/4 per cell, the amount that gives
         # each margin the Jeffreys prior of a binomial (1/2 per sign), so the margins become
         # (n_i + 1/2) / (N + 1) and the joint cells (n_ij + 1/4) / (N + 1).
         cell_prior = 0.25
-        denominator = float(n) + 4.0 * cell_prior
+        denominator = float(num_rows) + 4.0 * cell_prior
         marginal = (positive_count + 2.0 * cell_prior) / denominator
         threshold = _normal_icdf(marginal)
         mean = threshold.to(dtype=dtype)
 
         correlation = torch.eye(dim, dtype=dtype, device=device)
-        informative = (positive_count > 0.0) & (positive_count < float(n))
+        informative = (positive_count > 0.0) & (positive_count < float(num_rows))
         degenerate_count = int((~informative).sum().item())
         if degenerate_count:
             warnings.warn(
-                f"{degenerate_count} variables contain only one sign; their means are "
-                "regularized by the Jeffreys prior and their correlations are set to zero",
+                f"columns of the data that hold only one sign: {degenerate_count}; their means "
+                "are regularized by the Jeffreys prior and their correlations are set to zero",
                 RuntimeWarning,
                 stacklevel=3,
             )
@@ -734,7 +830,7 @@ class DichotomizedGaussian(nn.Module):
             i, j = chunk[0][usable], chunk[1][usable]
 
             joint_count = 0.25 * (
-                float(n)
+                float(num_rows)
                 + column_sum[i].to(solve_dtype)
                 + column_sum[j].to(solve_dtype)
                 + gram[i, j].to(solve_dtype)
@@ -764,13 +860,13 @@ class DichotomizedGaussian(nn.Module):
 
 
 class Baseline(Protocol):
-    """The interface every baseline implements: ``fit`` a spin matrix, ``sample`` rows."""
+    """The interface every baseline implements: ``fit`` to data, then ``sample`` rows."""
 
-    def fit(self, x: torch.Tensor) -> None:
-        """Match the model to the ``(N, dim)`` spin matrix ``x``."""
+    def fit(self, spins: torch.Tensor) -> None:
+        """Match the model to the data, an ``(N, dim)`` tensor of spins."""
 
-    def sample(self, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
-        """Draw ``n`` rows of float32 ``+-1`` spins, shape ``(n, dim)``."""
+    def sample(self, num_samples: int, generator: torch.Generator | None = None) -> torch.Tensor:
+        """Draw ``num_samples`` rows of float32 ``+-1`` spins, shape ``(num_samples, dim)``."""
 
 
 #: Baseline name -> constructor (takes the spin count), weakest baseline first.

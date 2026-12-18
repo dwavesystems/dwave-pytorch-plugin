@@ -1,7 +1,7 @@
 ---
 prelude: >
-    Graph-restricted Boltzmann machines and their samplers now store one quadratic bias per edge
-    and build the dense coupling matrix on the fly wherever a matrix product is the efficient
+    Graph-restricted Boltzmann machines and their samplers keep one quadratic bias per edge
+    and now build the dense coupling matrix on the fly wherever a matrix product is the efficient
     computation: energies, effective fields and block-Gibbs updates are dense matrix products,
     while parameters, gradients, optimizer state and the interfaces of the samplers and of the
     ``Ising`` layer have one entry per node and per edge. This release is not backward compatible;
@@ -9,7 +9,8 @@ prelude: >
 features:
   - |
     ``GraphRestrictedBoltzmannMachine.quadratic`` is a per-edge ``(n_edges,)`` parameter in the
-    order of ``edges``. New methods ``effective_field``, ``sufficient_statistics``,
+    order of ``edges``. New methods ``effective_field``, ``moments`` (the batch average of the
+    sufficient statistics: the mean spins followed by the mean edge products),
     ``conditional_expectation`` and ``pad_visible``; new attributes ``visible_nodes``,
     ``n_visible``, ``n_hidden`` and ``connected_hidden``. All methods accept arbitrary leading
     batch dimensions.
@@ -19,11 +20,12 @@ features:
     it sums out exactly (``free_energy``).
     ``conditional_expectation`` gives the exact conditional expectations of the hidden units (or
     of any set of pairwise non-adjacent unknown spins), and ``TorchSampler.complete`` fills in
-    samples drawn conditioned on the data by any sampler (for example ``DimodSampler`` or
-    ``BlockSampler``), for models whose hidden units are adjacent. All keep the objective
-    differentiable with respect to the observations.
+    samples drawn conditioned on the data by a ``DimodSampler`` or a ``BlockSampler``, for
+    models whose hidden units are adjacent. All keep the objective differentiable with respect
+    to the observations.
   - |
-    Samplers are ``torch.nn.Module`` subclasses holding the model as the submodule ``model``:
+    Samplers are ``torch.nn.Module`` subclasses holding the model as a submodule,
+    ``sampler.model``:
     ``sampler.to(device)``, ``state_dict()`` and friends act on model and sampler state together.
     ``BlockSampler`` computes effective fields with one matrix product per block, computes a greedy
     colouring when none is given, and supports conditional sampling of arbitrary partially observed
@@ -32,12 +34,12 @@ features:
     visible and hidden layers.
   - |
     ``DimodSampler`` submits binary quadratic models built directly from the tensors, and builds
-    conditional models from the model's dense effective fields on the subgraph of the free
+    conditional models from the model's effective fields on the subgraph of the free
     variables (no per-row ``fix_variables``), applying ``prefactor`` and clipping consistently.
     ``DimodSampler.to_bqm`` returns the model as it is submitted to the wrapped sampler.
-    ``dwave.plugins.torch.utils.to_bqm`` converts the biases of an Ising model on a
+    ``dwave.plugins.torch.samplers.to_bqm`` converts the biases of an Ising model on a
     ``GraphIndex`` to a ``dimod.BinaryQuadraticModel`` without intermediate dictionaries, and
-    ``dwave.plugins.torch.utils.sampleset_to_tensor`` repeats aggregated samples according to
+    ``dwave.plugins.torch.samplers.sampleset_to_tensor`` repeats aggregated samples according to
     ``num_occurrences``, which replaces the dependency on ``dwave-hybrid``.
   - |
     ``dwave.plugins.torch.graph.GraphIndex`` is the ``torch.nn.Module`` base class of
@@ -53,13 +55,19 @@ features:
       and ``quadratic``, which a model such as the Boltzmann machine holds as parameters.
 
     ``dwave.plugins.torch.graph`` holds the graph core and
-    imports nothing but PyTorch, and ``dwave.plugins.torch.utils`` holds the dimod conversions.
+    depends on nothing but PyTorch, and ``dwave.plugins.torch.samplers`` holds the dimod
+    conversions.
   - |
-    Samplers bind to any ``GraphIndex`` and gain ``sample_biases(linear, quadratic)``, which
-    samples a batch of Ising models on the graph given by their per-edge biases. ``BlockSampler`` updates
-    every block for all models and chains with one batched matrix product, so batches of models
-    are sampled on the GPU; ``DimodSampler`` scales, clips and submits the models one after the
-    other. ``sample`` and ``complete`` keep sampling the parameters of a bound
+    ``BlockSampler`` and ``DimodSampler`` bind to any ``GraphIndex`` and gain
+    ``sample_biases(linear, quadratic)``, which samples a batch of Ising models on the graph
+    given by their per-edge biases. ``BlockSampler`` updates every block for all models and
+    chains with one batched matrix product, so batches of models are sampled on the GPU, and
+    its ``sample_biases`` takes the number of sweeps as the required keyword ``sweeps``;
+    ``DimodSampler`` scales, clips and submits the models one after the other. ``sample``
+    samples the biases that the bound module holds itself, such as the parameters of a
+    ``GraphRestrictedBoltzmannMachine``, and ``complete`` needs that class. ``sample`` and
+    ``DimodSampler.to_bqm`` raise ``TypeError`` when the module holds no ``linear`` and
+    ``quadratic`` of its own, and ``complete`` when it is not a
     ``GraphRestrictedBoltzmannMachine``.
   - |
     The ``Ising`` layer no longer samples: ``forward(linear, quadratic, spins)`` takes the spins
@@ -82,23 +90,22 @@ features:
     for the provided statistics and by one evaluation per sample otherwise.
     ``expectation(graph, spins, statistic, *inputs, linear=None, quadratic=None)`` takes
     any graph module and uses its own biases when none are given, so a Boltzmann machine prior
-    is trained by the maximum mean discrepancy with ``expectation(prior, samples, SquaredMMD(),
-    reference)``. ``GraphIndex.statistics`` returns the sufficient statistics of spins, and
-    ``Mean(graph.statistics)`` is the layer of sufficient statistics.
+    is trained by the maximum mean discrepancy with
+    ``expectation(prior, samples, SquaredMMD(), reference)``.
+    ``GraphIndex.sufficient_statistics`` returns the sufficient statistics of spins, and
+    ``Mean(graph.sufficient_statistics)`` is the layer of sufficient statistics.
   - |
     ``dwave.plugins.torch.nn.functional.gumbel_spins`` samples spins from encoder logits with the
     straight-through Gumbel-softmax estimator. It is the discretisation step of the discrete
     variational autoencoder of ``examples/discrete_variational_autoencoder.py``.
   - |
-    ``dwave.plugins.torch.nn`` exports the kernels, losses and Ising modules.
+    ``dwave.plugins.torch.nn`` exports ``Ising``, its statistics ``Mean`` and ``SquaredMMD``, and
+    ``MaximumMeanDiscrepancyLoss``.
 upgrade:
   - |
-    ``GraphRestrictedBoltzmannMachine.quadratic`` has shape ``(n_edges,)`` and holds the bias of
-    every edge in the order of ``edges``, irrespective of the orientation given at construction.
-    ``sufficient_statistics`` returns batch-averaged statistics in the layout of the parameters
-    instead of per-sample statistics.
-    ``theta``, ``interactions``, ``to_ising`` (use ``DimodSampler.to_bqm`` or
-    ``dwave.plugins.torch.utils.to_bqm``, and ``bqm.to_ising()`` for the dictionaries),
+    In ``GraphRestrictedBoltzmannMachine``, ``theta``, ``interactions``, ``to_ising`` (use
+    ``DimodSampler.to_bqm`` or
+    ``dwave.plugins.torch.samplers.to_bqm``, and ``bqm.to_ising()`` for the dictionaries),
     ``idx_to_node`` (use ``nodes[idx]``) and the deprecated
     ``sample``/``sampleset_to_tensor`` methods are removed. ``edge_idx_i``/
     ``edge_idx_j`` hold the smaller/larger node index of each edge irrespective of the orientation
@@ -108,48 +115,49 @@ upgrade:
     The parameters of ``GraphRestrictedBoltzmannMachine`` are registered under their public
     names, and the index buffers (``edge_idx_i``, ``edge_idx_j``, ``visible_idx`` and
     ``hidden_idx``) are derived from the constructor arguments and not saved, so the keys of
-    ``state_dict()`` are ``linear`` and ``quadratic`` (``model.linear``, ``model.quadratic`` and
+    ``state_dict()`` are ``linear`` and ``quadratic``, beside the record of the graph,
+    ``graph_json`` (``model.linear``, ``model.quadratic``, ``model.graph_json`` and
     ``state`` for a ``BlockSampler``); checkpoints saved with earlier versions cannot be loaded.
     ``nodes``, ``edges``, ``hidden_nodes`` and ``visible_nodes`` are tuples.
   - |
-    ``quasi_objective(s_data, s_model)`` no longer takes ``kind``, ``sampler``, ``prefactor``,
-    ``linear_range``, ``quadratic_range`` or ``sample_kwargs``: observations of a model whose
+    ``quasi_objective(*, data, samples)`` takes its two tensors by keyword and no longer takes
+    ``kind``, ``sampler``, ``prefactor``, ``linear_range``, ``quadratic_range`` or
+    ``sample_kwargs``: observations of a model whose
     hidden units are not adjacent are passed as they are (formerly ``kind="exact-disc"``), those
     of any other model are completed beforehand with ``sampler.complete`` (formerly
     ``kind="sampling"``), and the sampling arguments moved to ``DimodSampler``. The objective is
     a 0-d tensor.
   - |
     Samplers take the model as their first argument (``model``), hold it as a submodule and are
-    moved in place by ``to()``. Their configuration is exposed as plain attributes:
-    ``BlockSampler.schedule``, ``BlockSampler.proposal_acceptance_criteria``,
+    moved in place by ``to()``. Their configuration is exposed as attributes:
+    ``BlockSampler.beta``, ``BlockSampler.proposal_acceptance_criteria``,
     ``DimodSampler.sampler``, ``DimodSampler.prefactor``, ``DimodSampler.linear_range``,
     ``DimodSampler.quadratic_range`` and ``DimodSampler.sample_kwargs``. ``BlockSampler`` exposes
     ``state`` (the buffer holding the persistent chains, a key of ``state_dict()``),
-    ``partition`` and ``seed`` instead of parameters; conditional ``sample(x)`` returns
-    ``(..., num_samples, n_nodes)`` and requires ``x`` to have shape ``(..., n_nodes)`` (the batch
-    size no longer has to equal the number of chains). Unseeded samplers draw from the global
-    PyTorch generator. ``DimodSampler.sample_set`` is the sample set as returned by the wrapped
-    sampler.
-    ``TorchSampler`` subclasses implement ``sample_biases`` in addition to ``sample``, and
-    ``sample``, ``complete`` and ``DimodSampler.to_bqm`` raise ``TypeError`` when the sampler is
-    bound to a graph module that is not a ``GraphRestrictedBoltzmannMachine``.
+    ``partition`` and ``seed`` instead of parameters; conditional ``sample(spins, sweeps=...)``
+    returns ``(..., num_samples, n_nodes)`` and requires ``spins`` to have shape
+    ``(..., n_nodes)`` (the batch size no longer has to equal the number of chains). Unseeded
+    samplers draw from the global PyTorch generator. ``DimodSampler.sample_set`` is the sample
+    set as returned by the wrapped sampler.
+    ``TorchSampler`` subclasses implement ``sample_biases`` in addition to ``sample``.
   - |
-    ``BipartiteGibbsSampler`` is removed. ``BlockSampler(model, colouring=lambda node: node in
-    hidden)`` is the same two-block Gibbs sampler (visible units first, hidden units second) and
+    ``BipartiteGibbsSampler`` is removed.
+    ``BlockSampler(model, colouring=lambda node: node in hidden)`` is the same two-block Gibbs
+    sampler (visible units first, hidden units second) and
     raises ``ValueError`` for an edge within a layer, as the removed class did.
   - |
     ``Ising(nodes, edges, statistic=None)`` no longer takes ``sampler``, ``sample_params`` or
-    ``beta``, and ``set_sampler``, ``set_sample_params``, ``set_beta`` and the ``beta`` buffer are
-    removed. ``Ising.forward(linear, quadratic, spins, *inputs)`` and
-    ``Ising.estimate_betas(linear, quadratic, spins)`` take per-edge quadratic biases of shape
+    ``beta``, and ``set_sampler``, ``set_sample_params``, ``set_beta``, ``estimate_betas`` and
+    the ``beta`` property are removed. ``Ising.forward(linear, quadratic, spins, *inputs)`` takes
+    per-edge quadratic biases of shape
     ``(*batch, n_edges)`` and spins of shape ``(*batch, M, n_nodes)`` sampled from the models
     with any number of batch dimensions, e.g.
-    ``BlockSampler(ising).sample_biases(linear, quadratic)`` or
+    ``BlockSampler(ising).sample_biases(linear, quadratic, sweeps=30)`` or
     ``DimodSampler(ising, sampler, prefactor=1 / beta).sample_biases(linear, quadratic)``, and
-    ``forward`` passes further inputs on to the statistic. ``IsingExpectation``,
+    passes further inputs on to the statistic. ``IsingExpectation``,
     ``SpinStatistic``, ``IdentityStatistic``, ``IsingStatistic`` and ``Ising.dim_out`` are
-    removed: ``Mean()`` replaces ``IdentityStatistic``, ``Mean(graph.statistics)`` replaces
-    ``IsingStatistic.from_graph``, and a statistic is any module of the set of samples (see the
+    removed: ``Mean()`` replaces ``IdentityStatistic``, ``Mean(graph.sufficient_statistics)``
+    replaces ``IsingStatistic``, and a statistic is any module of the set of samples (see the
     features above). ``node_idx_of_edges_1``/``node_idx_of_edges_2`` are renamed
     ``edge_idx_i``/``edge_idx_j``, ``num_nodes``/``num_edges`` are renamed
     ``n_nodes``/``n_edges``, and ``nodes`` and ``edges`` are tuples.
@@ -163,9 +171,9 @@ upgrade:
     ``pseudo_kl_divergence_loss`` moved from ``dwave.plugins.torch.models.losses`` to
     ``dwave.plugins.torch.nn.functional`` and the ``models.losses`` package is removed.
     ``randspin`` and the ``dwave.plugins.torch.tensor`` module are removed; it was
-    ``2 * torch.randint(0, 2, size) - 1``. ``dwave.plugins.torch.nn.modules.ising`` is a module holding
-    ``Ising``; the statistics ``Mean`` and ``SquaredMMD`` are in
-    ``dwave.plugins.torch.nn.modules.statistics``. All of these remain exported by
+    ``2 * torch.randint(0, 2, size) - 1``. ``dwave.plugins.torch.nn.modules.ising`` is a module
+    holding ``Ising``; the statistics ``Mean`` and ``SquaredMMD`` are in
+    ``dwave.plugins.torch.nn.modules.statistics``. All of these are exported by
     ``dwave.plugins.torch.nn``.
   - |
     ``DiscreteVariationalAutoencoder`` is removed from ``dwave.plugins.torch.models``: it wired
@@ -174,23 +182,23 @@ upgrade:
     lines and trains it with ``gumbel_spins``, ``pseudo_kl_divergence_loss`` and a Boltzmann
     machine prior sampled by a ``BlockSampler``.
   - |
-    ``dwave-hybrid`` and ``einops`` are no longer dependencies, and ``dwave-graphs`` is required only
-    by the tests and examples. Package discovery is restricted to the ``dwave`` namespace, and the
-    ``setup.py`` shim is removed in favour of ``pyproject.toml``.
+    ``dwave-hybrid`` and ``einops`` are no longer dependencies, and ``dwave-graphs`` is required
+    only by the tests and examples. Package discovery is restricted to the ``dwave`` namespace,
+    and the ``setup.py`` shim is removed in favour of ``pyproject.toml``.
 fixes:
   - |
     The random initialisation of the quadratic biases of ``GraphRestrictedBoltzmannMachine`` put
     every model in the spin-glass phase at unit inverse temperature (an effective coupling of 2.5
     against a transition at 1), while its docstring claimed the paramagnetic phase. The standard
-    deviation of the bias of edge ``(u, v)`` is now ``1 / (init_temperature * (deg(u) deg(v)) ** 0.25)``,
-    where the new constructor argument ``init_temperature`` is the initial temperature in units of
-    the model's critical temperature. Its default of 4 reproduces Hinton's standard deviation of
-    0.01 on a 784-by-500 restricted Boltzmann machine and keeps Zephyr and Pegasus graphs far
-    inside the paramagnetic phase.
+    deviation of the bias of edge ``(u, v)`` is now ``init_beta / (deg(u) deg(v)) ** 0.25``,
+    where the new constructor argument ``init_beta`` is the initial inverse temperature in units
+    of the model's critical inverse temperature. Its default of 0.25 reproduces Hinton's standard
+    deviation of 0.01 on a 784-by-500 restricted Boltzmann machine and keeps Zephyr and Pegasus
+    graphs far inside the paramagnetic phase.
   - |
     Effective fields of hidden units were wrong whenever a hidden node was the first endpoint of
-    some edges and the second endpoint of others (neighbours were paired with the wrong weights), and
-    were ``NaN`` for models with connected hidden units.
+    some edges and the second endpoint of others (neighbours were paired with the wrong weights),
+    and were ``NaN`` for models with connected hidden units.
   - |
     Conditional sampling of hidden units did not scale the effective fields by ``prefactor`` and
     ignored ``num_occurrences``; sampling the hidden units for the quasi-objective failed with the
@@ -203,19 +211,5 @@ fixes:
     by default, so repeated reads counted once in its outputs and gradients, and it failed when
     the numbers of distinct samples differed between batch elements.
   - |
-    ``TorchSampler.to()`` no longer leaves the original sampler half-moved; ``GaussianKernel`` no
-    longer produces zero bandwidths for integer ``factor``; ``tests/test_samplers`` is now
-    collected by test discovery.
-  - |
-    A ``Kernel`` no longer requires at least two items per input; that requirement belongs to the
-    maximum mean discrepancy and is enforced by ``maximum_mean_discrepancy_loss``. Kernels take
-    ``(..., n, F)`` tensors of ``F``-dimensional items, with broadcasting batch dimensions, and
-    return ``(..., n_x, n_y)`` kernel matrices; items with several feature dimensions are
-    flattened by the caller, as ``maximum_mean_discrepancy_loss`` does. The docstrings of
-    ``Kernel`` and ``GaussianKernel`` describe what is computed: ``exp(-d^2 / sigma_i)`` with the
-    base bandwidth the mean squared distance between distinct items, estimated per batch element.
-  - |
-    A seeded ``BlockSampler`` drew its initial states and its first sweep from two generators with
-    the same seed, and reseeded from scratch whenever it changed device. All draws now descend from
-    one generator seeded at construction, and moving the sampler to another device starts a new
-    stream derived from it.
+    ``TorchSampler.to()`` no longer leaves the original sampler half-moved;
+    ``tests/test_samplers`` is now collected by test discovery.

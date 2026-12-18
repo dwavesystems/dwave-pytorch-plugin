@@ -21,7 +21,7 @@ from dimod import BinaryQuadraticModel
 
 from dwave.plugins.torch.models.boltzmann_machine import GraphRestrictedBoltzmannMachine as GRBM
 from dwave.plugins.torch.samplers.block_spin_sampler import BlockSampler
-from dwave.plugins.torch.utils import to_bqm
+from dwave.plugins.torch.samplers.dimod_sampler import to_bqm
 
 
 def set_weights(bm: GRBM, linear, quadratic) -> None:
@@ -99,7 +99,7 @@ def constant_randspin(value: float = 1.0):
     return unittest.mock.patch.object(BlockSampler, "_random_spins", new=constant_spins)
 
 
-def exact_update_probabilities(graph, x, linear, quadratic, block, beta, criterion) -> torch.Tensor:
+def exact_update_probabilities(graph, spins, linear, quadratic, block, beta, criterion) -> torch.Tensor:
     """The probabilities a block update must draw with, computed from exact energies.
 
     For ``"Gibbs"`` these are the conditional probabilities of the spins of ``block`` being ``+1``
@@ -107,19 +107,19 @@ def exact_update_probabilities(graph, x, linear, quadratic, block, beta, criteri
     Biases follow the batching convention of ``GraphIndex.energy``.
 
     Returns:
-        torch.Tensor: Probabilities of shape ``(*x.shape[:-1], len(block))``.
+        torch.Tensor: Probabilities of shape ``(*spins.shape[:-1], len(block))``.
     """
     probabilities = []
     for node in block.tolist():
-        plus, minus = x.clone(), x.clone()
+        plus, minus = spins.clone(), spins.clone()
         plus[..., node], minus[..., node] = 1.0, -1.0
-        e_plus = graph.energy(plus, linear, quadratic)
-        e_minus = graph.energy(minus, linear, quadratic)
+        e_plus = graph.energy(plus, linear=linear, quadratic=quadratic)
+        e_minus = graph.energy(minus, linear=linear, quadratic=quadratic)
         if criterion == "Gibbs":
             probabilities.append(torch.sigmoid(-beta * (e_plus - e_minus)))
         else:
-            current = graph.energy(x, linear, quadratic)
-            flipped = torch.where(x[..., node] > 0, e_minus, e_plus)
+            current = graph.energy(spins, linear=linear, quadratic=quadratic)
+            flipped = torch.where(spins[..., node] > 0, e_minus, e_plus)
             probabilities.append(torch.exp(-beta * (flipped - current)).clamp(max=1.0))
     return torch.stack(probabilities, -1)
 

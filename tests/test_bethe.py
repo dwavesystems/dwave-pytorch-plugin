@@ -19,9 +19,11 @@ model."""
 import itertools
 import math
 import unittest
+from unittest import mock
 
 import torch
 
+from dwave.plugins.torch import functional
 from dwave.plugins.torch.bethe import BetheFit, bethe_inverse, fit_bethe
 from dwave.plugins.torch.graph import GraphIndex
 from dwave.plugins.torch.models import GraphRestrictedBoltzmannMachine as GRBM
@@ -37,19 +39,23 @@ TREE_QUADRATIC = torch.tensor([-0.8, 0.6, -0.4, 0.9, -0.3], dtype=torch.float64)
 
 def enumerate_model(model: GRBM) -> tuple[torch.Tensor, torch.Tensor]:
     """Every configuration of a small model and its probability, in float64."""
-    states = torch.tensor(
+    configurations = torch.tensor(
         list(itertools.product([-1.0, 1.0], repeat=model.n_nodes)), dtype=torch.float64
     )
     with torch.no_grad():
-        energies = model.energy(states, model.linear.double(), model.quadratic.double())
-    return states, torch.softmax(-energies, 0)
+        energies = model.energy(
+            configurations, linear=model.linear.double(), quadratic=model.quadratic.double()
+        )
+    return configurations, torch.softmax(-energies, 0)
 
 
 def exact_moments(model: GRBM) -> tuple[torch.Tensor, torch.Tensor]:
     """The means and the covariance matrix of the spins of a small model, by enumeration."""
-    states, probabilities = enumerate_model(model)
-    mean = probabilities @ states
-    covariance = (states * probabilities[:, None]).T @ states - torch.outer(mean, mean)
+    configurations, probabilities = enumerate_model(model)
+    mean = probabilities @ configurations
+    covariance = (
+        (configurations * probabilities[:, None]).T @ configurations - torch.outer(mean, mean)
+    )
     return mean, covariance
 
 
@@ -89,9 +95,9 @@ class TestBetheInverse(unittest.TestCase):
 
         with self.subTest("The estimate is the model of the table"):
             model = GRBM("ab", [("a", "b")], linear=fit.linear, quadratic=fit.quadratic)
-            states, probabilities = enumerate_model(model)
-            for state, probability in zip(states.tolist(), probabilities.tolist()):
-                self.assertAlmostEqual(probability, cells[state[0], state[1]], places=6)
+            configurations, probabilities = enumerate_model(model)
+            for pair, probability in zip(configurations.tolist(), probabilities.tolist()):
+                self.assertAlmostEqual(probability, cells[pair[0], pair[1]], places=6)
 
     def test_exact_on_a_tree(self):
         # On the exact moments of a tree model the estimate is the model
@@ -149,8 +155,7 @@ class TestBetheInverse(unittest.TestCase):
     def test_loops_are_an_approximation(self):
         # A triangle of spins that agree: the estimate reads every coupling too strong, and no
         # exception is made for a graph with loops
-        model = GRBM(range(3), [(0, 1), (0, 2), (1, 2)], init_temperature=math.inf)
-        model.set_quadratic(torch.full((3,), -0.6))
+        model = GRBM(range(3), [(0, 1), (0, 2), (1, 2)], quadratic=torch.full((3,), -0.6))
         fit = bethe_inverse(model, *exact_moments(model))
         self.assertTrue((fit.quadratic < -0.6).all() and (fit.quadratic > -1.0).all())
         torch.testing.assert_close(fit.linear, torch.zeros(3, dtype=torch.float64), atol=1e-12, rtol=0)
@@ -183,7 +188,7 @@ class TestBetheInverse(unittest.TestCase):
             torch.testing.assert_close(fit.quadratic, torch.zeros(2, dtype=torch.float64))
         with self.subTest("Without edges the spins are independent, and nothing is inverted"):
             # three configurations of four spins: their covariance matrix has no inverse
-            spins = torch.tensor([[1, 1, -1, 1], [-1, 1, 1, 1], [1, -1, 1, -1]])
+            spins = torch.tensor([[1.0, 1.0, -1.0, 1.0], [-1.0, 1.0, 1.0, 1.0], [1.0, -1.0, 1.0, -1.0]])
             fit = fit_bethe(GraphIndex(range(4), []), spins, smoothing=0.0)
             torch.testing.assert_close(fit.linear, -torch.atanh(spins.double().mean(0)))
             self.assertEqual((0,), tuple(fit.quadratic.shape))
@@ -217,6 +222,20 @@ class TestBetheInverse(unittest.TestCase):
         same_mean[1] = mean[0]
         with self.assertRaisesRegex(ValueError, "no inverse"):
             bethe_inverse(graph, same_mean, repeated)
+        with self.subTest("Moments that are not finite, or not tensors, are refused by name"):
+            for bad in (math.nan, math.inf):
+                broken = mean.clone()
+                broken[2] = bad
+                with self.assertRaisesRegex(ValueError, "must be finite"):
+                    bethe_inverse(graph, broken, covariance)
+                broken = covariance.clone()
+                broken[0, 1] = broken[1, 0] = bad
+                with self.assertRaisesRegex(ValueError, "must be finite"):
+                    bethe_inverse(graph, mean, broken)
+            with self.assertRaisesRegex(TypeError, "mean must be a torch.Tensor, got list"):
+                bethe_inverse(graph, mean.tolist(), covariance)
+            with self.assertRaisesRegex(TypeError, "covariance must be a torch.Tensor, got ndarray"):
+                bethe_inverse(graph, mean, covariance.numpy())
 
 
 class TestFitBethe(unittest.TestCase):
@@ -224,29 +243,45 @@ class TestFitBethe(unittest.TestCase):
     def setUpClass(cls):
         # Exact samples of the tree model, by enumeration
         cls.model = tree_model()
-        states, probabilities = enumerate_model(cls.model)
+        configurations, probabilities = enumerate_model(cls.model)
         generator = torch.Generator().manual_seed(0)
         rows = torch.multinomial(probabilities, 40000, replacement=True, generator=generator)
-        cls.spins = states[rows]
+        cls.spins = configurations[rows]
 
-    def test_is_the_inverse_of_the_sample_moments(self):
+    def test_is_the_inverse_of_the_moments_of_the_data(self):
         spins = self.spins
         mean = spins.mean(0)
         covariance = spins.T @ spins / spins.shape[0] - torch.outer(mean, mean)
         fit = fit_bethe(self.model, spins)
-        self.assertEqual(fit.smoothing, 1 / 40001)  # one further configuration of independent spins
+        self.assertEqual(fit.smoothing, 1 / 40001)  # one further row of independent spins
         expected = bethe_inverse(self.model, mean, covariance, smoothing=1 / 40001)
         torch.testing.assert_close(fit.linear, expected.linear, rtol=0, atol=1e-12)
         torch.testing.assert_close(fit.quadratic, expected.quadratic, rtol=0, atol=1e-12)
 
-        with self.subTest("Integer and single-precision spins give the same estimate"):
-            for cast in (spins.long(), spins.float(), spins.to(torch.int8)):
-                again = fit_bethe(self.model, cast)
-                torch.testing.assert_close(again.quadratic, fit.quadratic, rtol=0, atol=1e-12)
+        with self.subTest("Single-precision spins give the same estimate"):
+            again = fit_bethe(self.model, spins.float())
+            torch.testing.assert_close(again.quadratic, fit.quadratic, rtol=0, atol=1e-12)
+
+        with self.subTest("Integer spins are refused, not converted"):
+            for cast in (spins.long(), spins.to(torch.int8)):
+                with self.assertRaisesRegex(ValueError, "floating dtype"):
+                    fit_bethe(self.model, cast)
 
         with self.subTest("The biases of the graph module are ignored"):
             bare = fit_bethe(GraphIndex(NODES, TREE), spins)
             torch.testing.assert_close(bare.quadratic, fit.quadratic, rtol=0, atol=0)
+
+        with self.subTest("The sums behind the moments are the shared ones, over ten chunks"):
+            # 40000 rows, 4096 at a time: whole numbers in float64, the bits of one product
+            with mock.patch.object(
+                functional, "column_sums_and_gram", wraps=functional.column_sums_and_gram
+            ) as shared:
+                again = fit_bethe(self.model, spins)
+            self.assertEqual(1, shared.call_count)
+            total, gram = functional.column_sums_and_gram(spins)
+            self.assertTrue(torch.equal(total, spins.sum(0)))
+            self.assertTrue(torch.equal(gram, spins.T @ spins))
+            self.assertTrue(torch.equal(again.quadratic, fit.quadratic))
 
     def test_recovers_the_planted_tree(self):
         # 40000 samples: the errors are sampling noise, a few times 1 / sqrt(40000)
@@ -272,18 +307,26 @@ class TestFitBethe(unittest.TestCase):
             )))
         self.assertLess(scores[0], scores[1])
 
-    def test_model_method_writes_the_estimate(self):
+    def test_the_setters_of_a_model_take_the_estimate(self):
+        # The fit is a function of a graph and data: it returns the estimate and leaves a model
+        # that was passed as the graph as it is. The setters of the model write the estimate
+        # in, cast to the dtype of the model
         model = GRBM(NODES, TREE)
-        fit = model.fit_bethe(self.spins, smoothing=0.01)
+        before = model.quadratic.detach().clone()
+        fit = fit_bethe(model, self.spins, smoothing=0.01)
         self.assertEqual(fit.smoothing, 0.01)
+        torch.testing.assert_close(model.quadratic.detach(), before, rtol=0, atol=0)
+        model.set_linear(fit.linear)
+        model.set_quadratic(fit.quadratic)
         self.assertEqual(model.linear.dtype, torch.float32)
         torch.testing.assert_close(model.linear, fit.linear.float())
         torch.testing.assert_close(model.quadratic, fit.quadratic.float())
         self.assertTrue(model.linear.requires_grad and model.quadratic.requires_grad)
-        with self.subTest("A model with hidden units cannot be fitted"):
+        with self.subTest("A model with hidden units cannot be fitted: its data lack columns"):
+            # the fit takes one column per node, and the data hold the visible ones only
             hidden = GRBM(NODES, TREE, hidden_nodes=[5])
-            with self.assertRaisesRegex(ValueError, "Bethe inverse fits fully visible models"):
-                hidden.fit_bethe(self.spins[:, :5])
+            with self.assertRaisesRegex(ValueError, r"shape \(\.\.\., M, 6\)"):
+                fit_bethe(hidden, self.spins[:, :5])
 
     def test_validation(self):
         graph = GraphIndex(NODES, TREE)
@@ -291,13 +334,22 @@ class TestFitBethe(unittest.TestCase):
             fit_bethe(graph, self.spins[:, :5])
         with self.assertRaisesRegex(ValueError, "fits a single model"):
             fit_bethe(graph, self.spins.reshape(4, 10000, 6))
-        with self.assertRaisesRegex(ValueError, "±1 values only"):
+        with self.assertRaisesRegex(ValueError, r"only -1 and \+1"):
             fit_bethe(graph, 0.5 * self.spins)
+        with self.subTest("Spins that break the convention of the package raise a named error"):
+            with self.assertRaisesRegex(ValueError, "these are bits"):
+                fit_bethe(graph, (self.spins + 1) / 2)
+            with self.assertRaisesRegex(ValueError, "floating dtype"):
+                fit_bethe(graph, self.spins > 0)
+            with self.assertRaisesRegex(ValueError, "At least one sample"):
+                fit_bethe(graph, self.spins[:0])
+            with self.assertRaisesRegex(TypeError, "must be a torch.Tensor, got list"):
+                fit_bethe(graph, self.spins[:8].tolist())
         constant = self.spins.clone()
         constant[:, 3] = 1.0
         with self.assertRaisesRegex(ValueError, r"spins of nodes \[3\] are constant"):
             fit_bethe(graph, constant)
-        # fewer configurations than nodes, none of whose spins is constant
+        # fewer rows than nodes, none of whose spins is constant
         few = -torch.ones(5, 6)
         few[torch.arange(5), torch.arange(5)] = 1.0
         few[:2, 5] = 1.0

@@ -23,12 +23,14 @@ import unittest.mock
 
 import torch
 
+from dwave.plugins.torch import functional
 from dwave.plugins.torch.graph import GraphIndex
 from dwave.plugins.torch.models import GraphRestrictedBoltzmannMachine as GRBM
 from dwave.plugins.torch.samplers import (
     BlockSampler,
     ParallelTemperingSampler,
     PartitionEstimate,
+    TorchSampler,
     annealed_importance_sampling,
     tempering_ladder,
 )
@@ -178,7 +180,8 @@ class TestPath(unittest.TestCase):
                 rows = torch.multinomial(probabilities, 40000, replacement=True, generator=generator)
                 v = states[rows][:, sampler._retained].clone()
                 hidden = path.sweep(
-                    v, torch.tensor(beta), path.terms(v)[2], sampler._rng(v.device)
+                    v, torch.tensor(beta), path.terms(v)[2],
+                    sampler.block_sampler.generator(v.device),
                 )
                 joint = torch.empty(40000, model.n_nodes)
                 joint[:, sampler._retained], joint[:, sampler._summed] = v, hidden
@@ -191,25 +194,27 @@ class TestParallelTemperingSampler(unittest.TestCase):
     def test_construction(self):
         model = build("restricted")
         sampler = ParallelTemperingSampler(model, betas=tempering_ladder(4, 1), num_chains=6, seed=0)
-        self.assertIsInstance(sampler, BlockSampler)
-        self.assertEqual((5, 6, 7), tuple(sampler.state.shape))
+        # `state` is the model's chains, as in a block sampler; the replicas are all of them
+        self.assertEqual((6, 7), tuple(sampler.state.shape))
+        self.assertEqual((5, 6, 7), tuple(sampler.replicas.shape))
         self.assertEqual(6, sampler.num_chains)
         self.assertIsInstance(sampler.betas, tuple)
         self.assertEqual(sampler.betas, tuple(tempering_ladder(4, 1).tolist()))
         self.assertEqual((sampler.betas[0], sampler.betas[1], sampler.betas[-1]), (0.0, 1 / 6, 1.0))
         self.assertIsNone(sampler.base)
-        self.assertTrue((sampler.state.abs() == 1).all())
+        self.assertTrue((sampler.replicas.abs() == 1).all())
         self.assertEqual((6, 7), tuple(sampler.sample().shape))
-        self.assertEqual((5, 6, 7), tuple(sampler.state.shape))
+        self.assertEqual((5, 6, 7), tuple(sampler.replicas.shape))
         default = ParallelTemperingSampler(model)
         self.assertEqual(default.betas, tuple(tempering_ladder().tolist()))
-        self.assertEqual((36, 1, 7), tuple(default.state.shape))
+        self.assertEqual(((36, 1, 7), (1, 7)), (tuple(default.replicas.shape), tuple(default.state.shape)))
 
         with self.subTest("Every replica starts from the given chains"):
             start = every_state(7)[[3, 77, 120]]
             sampler = ParallelTemperingSampler(model, betas=[0.0, 0.5, 1.0], num_chains=3,
                                                initial_states=start)
-            torch.testing.assert_close(sampler.state, start.expand(3, 3, 7))
+            torch.testing.assert_close(sampler.replicas, start.expand(3, 3, 7))
+            torch.testing.assert_close(sampler.state, start)
 
         with self.subTest("The visible units start from the base model"):
             # a bias of 20 holds a spin at -1, one of -20 at +1
@@ -217,7 +222,8 @@ class TestParallelTemperingSampler(unittest.TestCase):
             sampler = ParallelTemperingSampler(model, betas=[0.0, 1.0], base=base, num_chains=5)
             torch.testing.assert_close(sampler.base, base)
             expected = torch.tensor([-1.0, 1.0, -1.0, 1.0]).expand(2, 5, 4)
-            torch.testing.assert_close(sampler.state[..., model.visible_idx], expected)
+            torch.testing.assert_close(sampler.replicas[..., model.visible_idx], expected)
+            torch.testing.assert_close(sampler.state[..., model.visible_idx], expected[0])
 
         with self.subTest("Inverse temperatures beyond the model's"):
             sampler = ParallelTemperingSampler(model, betas=[0.0, 0.5, 1.0, 1.5], num_chains=2)
@@ -260,23 +266,65 @@ class TestParallelTemperingSampler(unittest.TestCase):
                 ParallelTemperingSampler(model, betas=bad)
         with self.assertRaisesRegex(ValueError, r"4 finite linear biases \(one per visible unit\)"):
             ParallelTemperingSampler(model, base=torch.zeros(7))
-        with self.assertRaisesRegex(ValueError, "finite linear biases"):
+        with self.assertRaisesRegex(ValueError, "finite linear biases, but 1 of 4 are NaN or inf"):
             ParallelTemperingSampler(model, base=torch.tensor([0.0, math.inf, 0.0, 0.0]))
+        # means of exactly -1 or +1 have no finite bias: the error says so, where it used to
+        # report the shape, which is right
+        with self.assertRaisesRegex(ValueError, "2 of 4 are NaN or infinite.* clamp the means"):
+            means = torch.tensor([1.0, -1.0, 0.5, 0.0])
+            ParallelTemperingSampler(model, base=-torch.atanh(means))
         # beyond the model, the path with a base model is not the model at another scale
         with self.assertRaisesRegex(ValueError, "above 1 need the uniform base model"):
             ParallelTemperingSampler(model, betas=[0.0, 1.0, 2.0], base=torch.zeros(4))
-        for call in (
-            lambda sampler: sampler.sample(sweeps=0),
-            lambda sampler: sampler.sample(torch.full((1, 7), torch.nan), sweeps=0),
-            lambda sampler: sampler.sample_biases(model.linear, model.quadratic, sweeps=0),
-        ):
+        for sweeps in (0, -2, 2.0):
             with self.assertRaisesRegex(ValueError, "`sweeps` should be a positive integer"):
-                call(ParallelTemperingSampler(model))
-        with self.assertRaisesRegex(ValueError, "positive integer"):
-            ParallelTemperingSampler(model, num_chains=0)
-        # the replicas give one sample per chain: a number of samples is not ignored
-        with self.assertRaisesRegex(ValueError, r"one sample per chain \(3 here\)"):
-            ParallelTemperingSampler(model, num_chains=3).sample(num_samples=2)
+                ParallelTemperingSampler(model, betas=[0.0, 1.0]).sample(sweeps=sweeps)
+        for num_chains in (0, 2.0):
+            with self.assertRaisesRegex(ValueError, "`num_chains` should be a positive integer"):
+                ParallelTemperingSampler(model, num_chains=num_chains)
+        # the replicas give one sample per chain: there is no number of samples to ask for, and
+        # the number of sweeps is a keyword
+        sampler = ParallelTemperingSampler(model, betas=[0.0, 1.0], num_chains=3)
+        self.assertRaises(TypeError, sampler.sample, num_samples=2)
+        self.assertRaises(TypeError, sampler.sample, None, 5)
+        # the start of the chains is checked like spins everywhere
+        with self.assertRaisesRegex(ValueError, "initial_states must have a floating dtype"):
+            ParallelTemperingSampler(model, initial_states=torch.ones(1, 7, dtype=torch.int64))
+        with self.assertRaisesRegex(ValueError, "initial_states must hold .* these are bits"):
+            ParallelTemperingSampler(model, initial_states=torch.tensor([[0.0, 1, 1, 0, 1, 0, 0]]))
+
+    def test_non_finite_biases_are_refused(self):
+        # A NaN bias used to reach torch.bernoulli as an invalid probability: the call raises
+        # an error that names the biases, and the replicas stay as they were
+        model = build("restricted")
+        sampler = ParallelTemperingSampler(model, betas=[0.0, 1.0], num_chains=4, seed=19)
+        replicas = sampler.replicas.clone()
+        with torch.no_grad():
+            model.quadratic[0] = math.nan
+        with self.assertRaisesRegex(ValueError, "quadratic.*finite"):
+            sampler.sample()
+        self.assertTrue(torch.equal(replicas, sampler.replicas))
+        with torch.no_grad():
+            model.quadratic[0], model.linear[2] = 0.0, math.inf
+        with self.assertRaisesRegex(ValueError, "linear.*finite"):
+            sampler.sample(sweeps=3)
+
+    def test_model_cast_after_construction(self):
+        # Casting the model alone leaves the chains, and the base model, in the earlier dtype:
+        # the next call names the mismatch and the remedy
+        model = build("lateral")
+        sampler = ParallelTemperingSampler(model, betas=[0.0, 0.5, 1.0], base=torch.zeros(4),
+                                           num_chains=5, seed=18)
+        model.double()
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "chains of the sampler are torch.float32 on cpu, but the biases of the model are "
+            "torch.float64 on cpu.* Cast or move this sampler",
+        ):
+            sampler.sample()
+        sampler.double()
+        samples = sampler.sample(sweeps=3)
+        self.assertEqual((torch.float64, (5, 7)), (samples.dtype, tuple(samples.shape)))
 
     def test_exchange_uses_the_exact_acceptance_probabilities(self):
         # With the uniform draws of the acceptance test fixed at 1/2, neighbouring replicas
@@ -289,7 +337,9 @@ class TestParallelTemperingSampler(unittest.TestCase):
             sampler = ParallelTemperingSampler(model, betas=betas, base=base, num_chains=64, seed=5)
             # the replicas start from the same chains: give each its own states to exchange
             generator = torch.Generator().manual_seed(6)
-            sampler.state.copy_(2.0 * torch.randint(0, 2, sampler.state.shape, generator=generator) - 1)
+            sampler.replicas.copy_(
+                2.0 * torch.randint(0, 2, sampler.replicas.shape, generator=generator) - 1
+            )
             retained = sampler._retained
             states = every_state(model.n_nodes)
             groups = code(states[:, retained])
@@ -307,7 +357,7 @@ class TestParallelTemperingSampler(unittest.TestCase):
             for sweep, pairs in ((0, ((0, 1), (2, 3))), (1, ((1, 2),))):
                 sampler._sweeps = sweep
                 path = sampler._path()
-                v = sampler.state[..., retained].clone()
+                v = sampler.replicas[..., retained].clone()
                 before = v.clone()
                 with unittest.mock.patch(
                     "torch.rand", side_effect=lambda shape, **kwargs: torch.full(shape, 0.5, dtype=kwargs["dtype"])
@@ -344,7 +394,7 @@ class TestParallelTemperingSampler(unittest.TestCase):
             samples, between = [], []
             for _ in range(10):
                 samples.append(sampler.sample(sweeps=5))
-                between.append(sampler.state[2, :, sampler._retained].clone())
+                between.append(sampler.replicas[2][:, sampler._retained].clone())
             _, probabilities, _ = exact_law(model)
             # an exact sample of 40000 rows sits at a distance of about 0.02; the ten samples
             # of a chain are dependent, hence the wider bound (the worst of 32 seeded runs was
@@ -368,9 +418,8 @@ class TestParallelTemperingSampler(unittest.TestCase):
         lighter = float(probabilities[states.mean(1) > 0].sum())
         self.assertTrue(0.2 < lighter < 0.35)
         start = torch.ones(1000, n)
-        gibbs = BlockSampler(model, num_chains=1000, schedule=[1.0] * 300,
-                             initial_states=start, seed=8)
-        self.assertGreater(float((gibbs.sample().mean(1) > 0).float().mean()), 0.99)
+        gibbs = BlockSampler(model, num_chains=1000, initial_states=start, seed=8)
+        self.assertGreater(float((gibbs.sample(sweeps=300).mean(1) > 0).float().mean()), 0.99)
         tempered = ParallelTemperingSampler(model, betas=tempering_ladder(12, 2), num_chains=1000,
                                             initial_states=start, seed=9)
         share = float((tempered.sample(sweeps=300).mean(1) > 0).float().mean())
@@ -378,6 +427,20 @@ class TestParallelTemperingSampler(unittest.TestCase):
         self.assertAlmostEqual(share, lighter, delta=0.07)
         self.assertGreater(float(tempered.swap_rates.min()), 0.2)
         self.assertGreater(tempered.round_trips, 1.0)
+
+    def test_calling_the_sampler_is_sample(self):
+        # `sampler(sweeps=n)` is `sampler.sample(sweeps=n)`: the same chains for the same seed
+        model = build("lateral")
+        kwargs = dict(betas=[0.0, 0.5, 1.0], num_chains=20, seed=3)
+        called = ParallelTemperingSampler(model, **kwargs)
+        sampled = ParallelTemperingSampler(model, **kwargs)
+        torch.testing.assert_close(called(sweeps=4), sampled.sample(sweeps=4))
+        torch.testing.assert_close(called(), sampled.sample())
+        torch.testing.assert_close(called.replicas, sampled.replicas)
+        with self.assertRaisesRegex(NotImplementedError, r"block_sampler.sample\(spins, sweeps"):
+            called(torch.full((2, 7), torch.nan), sweeps=4)
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            called(sweeps=0)
 
     def test_follows_the_biases_of_the_model(self):
         # Every call reads the current biases: fields of 20 on every spin leave no chain of the
@@ -392,7 +455,7 @@ class TestParallelTemperingSampler(unittest.TestCase):
     def test_statistics(self):
         # A model without biases: every replica samples the uniform distribution, so every
         # proposed exchange is accepted and the states travel along the ladder at full speed
-        model = GRBM(range(4), [(0, 1), (1, 2), (2, 3)], init_temperature=math.inf)
+        model = GRBM(range(4), [(0, 1), (1, 2), (2, 3)], init_beta=0)
         sampler = ParallelTemperingSampler(model, betas=[0.0, 0.5, 1.0], num_chains=8, seed=11)
         self.assertTrue(sampler.swap_rates.isnan().all())
         self.assertEqual(0.0, sampler.round_trips)
@@ -406,6 +469,78 @@ class TestParallelTemperingSampler(unittest.TestCase):
         sampler.reset_statistics()
         self.assertTrue(sampler.swap_rates.isnan().all())
         self.assertEqual(0.0, sampler.round_trips)
+
+        def counts(betas: list[float], sweeps: int) -> list[float]:
+            """The round trips of a sampler of this model after each of ``sweeps`` sweeps."""
+            sampler = ParallelTemperingSampler(model, betas=betas, num_chains=8, seed=11)
+            trips = []
+            for _ in range(sweeps):
+                sampler.sample()
+                trips.append(sampler.round_trips)
+            return trips
+
+        with self.subTest("Round trips, counted by hand"):
+            # Every exchange is accepted, so the states move like clockwork and the count is
+            # the same in every chain. Three replicas hold the states A, B, C, lowest inverse
+            # temperature first; the pairs (0, 1) and (1, 2) exchange in turn:
+            #   sweep  1 BAC   2 BCA   3 CBA   4 CAB   5 ACB   6 ABC   7 BAC ...
+            # A leaves the lowest end, reaches the model's on sweep 2 and is back on sweep 5:
+            # its first round trip. C completes one on sweep 6 (down on 3, up on 6), B on
+            # sweep 7 (down on 1, up on 4, down on 7). The pattern repeats every 6 sweeps: A
+            # completes its second on sweep 11 and C on sweep 12.
+            self.assertEqual(
+                [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0, 4.0, 5.0],
+                counts([0.0, 0.5, 1.0], 12),
+            )
+            # Two replicas exchange on every other sweep: both states complete a round trip
+            # on the second exchange, sweep 3, and another on the fourth, sweep 7
+            self.assertEqual([0.0, 0.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0], counts([0.0, 1.0], 8))
+            # The lowest inverse temperature need not be 0
+            self.assertEqual([0.0, 0.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0], counts([0.5, 1.0], 8))
+            # nor the model's the highest. Four replicas with the model's third, where the
+            # pairs (0, 1), (2, 3) and the pair (1, 2) exchange in turn:
+            #   sweep  1 BADC   2 BDAC   3 DBCA   4 DCBA   5 CDAB   6 CADB   7 ACBD   8 ABCD
+            # D reaches the model's end on sweep 1, the lowest on 3 and the model's again on
+            # 6; A the model's on 2 and the lowest again on 7; C the lowest on 5 and the
+            # model's again on 8
+            self.assertEqual(
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0], counts([0.0, 0.5, 1.0, 1.5], 8)
+            )
+
+        with self.subTest("The model's replica is the lowest: no journey to count"):
+            # The two ends of the journey are one replica. The count used to grow by one with
+            # every sweep, 49 after 50 sweeps, as if states crossed the ladder at full speed
+            for betas in ([1.0, 2.0], [1.0, 1.5, 2.0]):
+                sampler = ParallelTemperingSampler(model, betas=betas, num_chains=8, seed=11)
+                sampler.sample(sweeps=50)
+                self.assertEqual(0.0, sampler.round_trips)
+                self.assertEqual([1.0] * (len(betas) - 1), sampler.swap_rates.tolist())
+
+        with self.subTest("Round trips per chain"):
+            # The clockwork above runs in every chain alike: 5 round trips each after 12 sweeps
+            sampler = ParallelTemperingSampler(model, betas=[0.0, 0.5, 1.0], num_chains=8, seed=11)
+            sampler.sample(sweeps=12)
+            per_chain = sampler.round_trips_per_chain
+            self.assertEqual((torch.int64, (8,)), (per_chain.dtype, tuple(per_chain.shape)))
+            self.assertEqual([5] * 8, per_chain.tolist())
+            self.assertEqual(5.0, sampler.round_trips)
+            # Two chains that differ. Every exchange has acceptance probability 1 and is
+            # accepted if a uniform draw lies below it: with the draw fixed at 0 the first chain
+            # accepts them all, with the draw fixed at 1 the second accepts none. The first
+            # makes the 5 round trips, the second none, and their mean is 2.5
+            sampler = ParallelTemperingSampler(model, betas=[0.0, 0.5, 1.0], num_chains=2, seed=11)
+
+            def draws(shape, **kwargs):
+                return torch.tensor([0.0, 1.0], dtype=kwargs["dtype"]).expand(shape)
+
+            with unittest.mock.patch("torch.rand", side_effect=draws):
+                sampler.sample(sweeps=12)
+            self.assertEqual([5, 0], sampler.round_trips_per_chain.tolist())
+            self.assertEqual(2.5, sampler.round_trips)
+            self.assertEqual([0.5, 0.5], sampler.swap_rates.tolist())
+            sampler.reset_statistics()
+            self.assertEqual([0, 0], sampler.round_trips_per_chain.tolist())
+            self.assertEqual(0.0, sampler.round_trips)
 
         with self.subTest("Round trips are journeys to the model's replica, whatever lies beyond"):
             # an inverse temperature of 60 beyond the model's: its replica is frozen and hardly
@@ -435,36 +570,132 @@ class TestParallelTemperingSampler(unittest.TestCase):
             self.assertLess(float(sampler.swap_rates[0]), 0.05)
             self.assertLess(sampler.round_trips, 0.1)
 
-    def test_conditional_sampling_is_the_block_samplers(self):
-        # Partially observed spins are completed by block-Gibbs updates at unit inverse
-        # temperature, without the replicas
-        model = build("restricted")
+    def test_routes_that_tempering_cannot_serve(self):
+        # Tempering runs on the model's own biases: it holds no spin fixed, and it has no ladder
+        # for biases handed to a call. These calls raise and name the block sampler that serves
+        # them, where they used to run block-Gibbs chains without tempering under this name
+        model = build("connected")
         sampler = ParallelTemperingSampler(model, betas=[0.0, 1.0], num_chains=4, seed=13)
-        state = sampler.state.clone()
+        replicas, chains = sampler.replicas.clone(), sampler.state.clone()
         observations = every_state(4)[[1, 6, 11]]
-        completed = sampler.complete(observations, num_samples=5)
-        self.assertEqual((3, 5, 7), tuple(completed.shape))
-        torch.testing.assert_close(
-            completed[..., model.visible_idx], observations.unsqueeze(1).expand(3, 5, 4)
-        )
-        self.assertTrue((completed.abs() == 1).all())
-        torch.testing.assert_close(sampler.state, state)
-        biased = sampler.sample_biases(torch.full((2, 7), 20.0), torch.zeros(2, model.n_edges),
-                                       num_samples=3)
-        torch.testing.assert_close(biased, -torch.ones(2, 3, 7))
-        torch.testing.assert_close(sampler.state, state)
+        spins = model.pad_visible(observations)
+        for call in (
+            lambda: sampler.sample(spins),
+            lambda: sampler.sample(spins, sweeps=5),
+            lambda: sampler(spins),
+            lambda: sampler.complete(observations),
+            lambda: sampler.complete(observations, sweeps=5, num_samples=2),
+            lambda: sampler.sample_biases(model.linear, model.quadratic),
+            lambda: sampler.sample_biases(model.linear, model.quadratic, sweeps=5, num_samples=2),
+        ):
+            with self.assertRaisesRegex(
+                NotImplementedError,
+                r"model's own biases.*`sampler\.block_sampler\.\w+\(.*sweeps=\.\.\.\)`.*"
+                r"or a BlockSampler",
+            ):
+                call()
 
-        with self.subTest("`sweeps` is the number of block-Gibbs sweeps of these calls too"):
-            # hidden units that are adjacent are not completed exactly by one sweep
-            connected = build("connected")
-            sampler = ParallelTemperingSampler(connected, betas=[0.0, 1.0], num_chains=4, seed=13)
-            with unittest.mock.patch.object(sampler, "_step", wraps=sampler._step) as step:
-                sampler.complete(observations)
-                self.assertEqual(1, step.call_count)
-                sampler.complete(observations, num_samples=2, sweeps=6)
-                self.assertEqual(1 + 6, step.call_count)
-                sampler.sample_biases(connected.linear, connected.quadratic, sweeps=4)
-                self.assertEqual(1 + 6 + 4, step.call_count)
+        with self.subTest("The block sampler that the sampler owns serves them"):
+            block = sampler.block_sampler
+            self.assertIsInstance(block, BlockSampler)
+            completed = block.complete(observations, sweeps=6, num_samples=5)
+            self.assertEqual((3, 5, 7), tuple(completed.shape))
+            torch.testing.assert_close(
+                completed[..., model.visible_idx], observations.unsqueeze(1).expand(3, 5, 4)
+            )
+            self.assertTrue((completed.abs() == 1).all())
+            self.assertEqual((3, 2, 7), tuple(block.sample(spins, sweeps=3, num_samples=2).shape))
+            biased = block.sample_biases(
+                torch.full((2, 7), 20.0), torch.zeros(2, model.n_edges), sweeps=1, num_samples=3
+            )
+            torch.testing.assert_close(biased, -torch.ones(2, 3, 7))
+        # none of these calls touched the replicas or the chains of the model
+        self.assertTrue(torch.equal(replicas, sampler.replicas))
+        self.assertTrue(torch.equal(chains, sampler.state))
+
+    def test_structure(self):
+        # The tempering sampler owns a block sampler and is none itself. The block sampler
+        # holds the model, which is registered once, and the chains of the model
+        model = build("lateral")
+        sampler = ParallelTemperingSampler(model, betas=[0.0, 0.5, 1.0, 1.5], num_chains=5, seed=14)
+        self.assertIsInstance(sampler, TorchSampler)
+        self.assertNotIsInstance(sampler, BlockSampler)
+        # its `betas` are the ladder of the replicas; its block sampler, which serves the calls
+        # that tempering cannot, is at inverse temperature 1 whatever the ladder holds
+        self.assertEqual((0.0, 0.5, 1.0, 1.5), sampler.betas)
+        self.assertEqual(1.0, sampler.block_sampler.beta)
+        self.assertFalse(hasattr(sampler, "partition"))
+        self.assertIs(model, sampler.model)
+        self.assertIs(sampler.block_sampler.state, sampler.state)
+        self.assertListEqual([sampler.block_sampler], list(sampler.children()))
+        self.assertEqual(len(list(model.parameters())), len(list(sampler.parameters())))
+
+        with self.subTest("A checkpoint lists the biases once"):
+            keys = list(sampler.state_dict())
+            nested = {f"block_sampler.model.{key}" for key in model.state_dict()}
+            self.assertSetEqual({"replicas", "block_sampler.state"} | nested, set(keys))
+            self.assertEqual(1, sum(key.endswith("linear") for key in keys))
+            self.assertEqual(1, sum(key.endswith("quadratic") for key in keys))
+
+        with self.subTest("The chains of the model are a row of the replicas after every call"):
+            samples = sampler.sample(sweeps=3)
+            self.assertEqual((4, 5, 7), tuple(sampler.replicas.shape))
+            torch.testing.assert_close(samples, sampler.state)
+            torch.testing.assert_close(sampler.replicas[2], sampler.state)  # betas[2] is 1
+
+        with self.subTest("A call starts the model's replica from the chains of the block sampler"):
+            # block-Gibbs sweeps of the block sampler, or chains written into `state`, are
+            # where the next tempering call picks up
+            chains = every_state(7)[[5, 17, 60, 99, 120]]
+            sampler.state.copy_(chains)
+            seen, exchange = [], sampler._exchange
+
+            def record(path, v, terms, betas):
+                seen.append(v[2].clone())
+                return exchange(path, v, terms, betas)
+
+            with unittest.mock.patch.object(sampler, "_exchange", side_effect=record):
+                sampler.sample()
+            torch.testing.assert_close(seen[0], chains[:, sampler._retained])
+            before = sampler.state.clone()
+            swept = sampler.block_sampler.sample()  # one block-Gibbs sweep of the model's chains
+            torch.testing.assert_close(swept, sampler.state)
+            self.assertFalse(torch.equal(before, sampler.state))
+
+    def test_sweeps_are_the_one_sweep_of_the_package(self):
+        # The replicas, and the chains of annealed importance sampling, are swept by
+        # functional.block_gibbs_sweep_, the function that sweeps the chains of a block sampler.
+        # One call sweeps the retained spins of all replicas: the ladder leads the spins as a
+        # dimension, and the tilt is that of the base model. The hidden units that are summed
+        # out are drawn before it, in one exact draw from the fields that the exchange computed
+        retained = {"restricted": 4, "lateral": 4, "connected": 7, "visible": 6}
+        real = functional.block_gibbs_sweep_
+        for kind in KINDS:
+            model = build(kind)
+            base = 0.5 * torch.randn(model.n_visible, generator=torch.Generator().manual_seed(1))
+            sampler = ParallelTemperingSampler(
+                model, betas=[0.0, 0.5, 1.0], base=base, num_chains=5, seed=0
+            )
+            with unittest.mock.patch.object(functional, "block_gibbs_sweep_", wraps=real) as sweep:
+                sampler.sample(sweeps=6)
+                self.assertEqual(6, sweep.call_count, kind)
+                spins, blocks, _, couplings, beta = sweep.call_args.args
+                self.assertEqual((3, 5, retained[kind]), tuple(spins.shape))
+                self.assertEqual([0.0, 0.5, 1.0], beta.flatten().tolist())
+                self.assertEqual((3, 1, 1), tuple(beta.shape))
+                self.assertEqual((3, 1, retained[kind]), tuple(sweep.call_args.kwargs["tilt"].shape))
+                self.assertIs(sampler.block_sampler.generator(), sweep.call_args.kwargs["generator"])
+                # the blocks split the retained spins; without edges among them, no couplings
+                self.assertEqual(list(range(retained[kind])), sorted(torch.cat(blocks).tolist()))
+                self.assertEqual(kind == "restricted", couplings is None)
+                sweep.reset_mock()
+
+                # 7 inverse temperatures: 6 weights, and a sweep between two successive ones
+                annealed_importance_sampling(
+                    model, betas=torch.linspace(0, 1, 7), base=base, num_chains=9, seed=0
+                )
+                self.assertEqual(5, sweep.call_count, kind)
+                self.assertEqual((9, retained[kind]), tuple(sweep.call_args.args[0].shape))
 
     def test_seeds_and_state_dict(self):
         model = build("lateral")
@@ -475,18 +706,35 @@ class TestParallelTemperingSampler(unittest.TestCase):
         self.assertFalse(torch.equal(
             first.sample(sweeps=4), ParallelTemperingSampler(model, seed=15, **kwargs).sample(sweeps=4)
         ))
+        # one generator draws for the replicas and for the block sampler: the seed fixes both
+        spins = torch.full((2, 7), torch.nan)
+        second.sample(sweeps=4)
+        torch.testing.assert_close(
+            first.block_sampler.sample(spins, sweeps=2), second.block_sampler.sample(spins, sweeps=2)
+        )
+        torch.testing.assert_close(first.sample(sweeps=2), second.sample(sweeps=2))
         # the chains of every replica are saved; what the constructor derives is not
         state = first.state_dict()
-        self.assertEqual({"state", "model.linear", "model.quadratic"}, set(state))
-        self.assertEqual((3, 5, 7), tuple(state["state"].shape))
+        self.assertEqual((3, 5, 7), tuple(state["replicas"].shape))
+        self.assertEqual((5, 7), tuple(state["block_sampler.state"].shape))
         restored = ParallelTemperingSampler(build("lateral", seed=1), seed=16, **kwargs)
         restored.load_state_dict(state)
+        torch.testing.assert_close(restored.replicas, first.replicas)
         torch.testing.assert_close(restored.state, first.state)
         torch.testing.assert_close(restored.model.quadratic, model.quadratic)
         # the ladder is exact in every dtype the sampler is converted to
         for convert in (torch.nn.Module.double, torch.nn.Module.half, torch.nn.Module.float):
             self.assertEqual(convert(restored).betas, (0.0, 0.5, 1.0))
         self.assertEqual((5, 7), tuple(restored.sample(sweeps=2).shape))
+
+        with self.subTest("The checkpoint carries the graph of the model it nests"):
+            # the same nodes in another order: the model refuses the biases, which are stored
+            # by position, although the sampler holds it two modules down
+            self.assertIn("block_sampler.model.graph_json", state)
+            other = GRBM(model.nodes[::-1], model.edges, model.hidden_nodes)
+            reordered = ParallelTemperingSampler(other, seed=16, **kwargs)
+            with self.assertRaisesRegex(ValueError, "other nodes: at position 0"):
+                reordered.load_state_dict(state)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA not available")
     def test_cuda(self):
@@ -523,6 +771,23 @@ class TestAnnealedImportanceSampling(unittest.TestCase):
             self.assertAlmostEqual(float(estimate.log_partition), exact, places=5)
             self.assertLess(float(estimate.log_weights.std()), 1e-5)
 
+            with self.subTest("What every inverse temperature adds to the weights", hidden=hidden):
+                # The visible spins cancel between the model and the base model, so a step from
+                # beta to beta' adds the same to every weight: the sum over the hidden units of
+                # log 2 cosh(beta' h) - log 2 cosh(beta h), which is nothing without hidden units
+                betas = estimate.betas
+                torch.testing.assert_close(betas, torch.linspace(0, 1, 7).double())
+                self.assertEqual((6, 9), tuple(estimate.log_weight_increments.shape))
+                fields = linear[model.hidden_idx].double()
+                share = torch.stack([torch.log(2 * torch.cosh(beta * fields)).sum() for beta in betas])
+                torch.testing.assert_close(
+                    estimate.log_weight_increments, (share[1:] - share[:-1]).unsqueeze(1).expand(6, 9),
+                    rtol=0, atol=1e-6,
+                )
+                # equal weights: no error to first order, and every chain carries the estimate
+                self.assertLess(float(estimate.standard_error), 1e-6)
+                self.assertAlmostEqual(9.0, float(estimate.effective_sample_size), places=6)
+
     def test_one_step_is_importance_sampling(self):
         # Without intermediate inverse temperatures the weights are those of plain importance
         # sampling from the base model, exp(F_0(v) - F_1(v)): their exact mean over the base
@@ -557,6 +822,77 @@ class TestAnnealedImportanceSampling(unittest.TestCase):
                     float(estimate.log_partition), log_partition, delta=0.05, msg=f"{kind} {given}"
                 )
                 self.assertLess(float(estimate.log_weights.std()), 0.5, kind)
+                # The increments of the 199 steps, summed, plus the log partition function of
+                # the base model, here by enumeration at inverse temperature 0, are the log
+                # weights; and the error the estimate states covers its distance to the truth
+                self.assertEqual((199, 1000), tuple(estimate.log_weight_increments.shape))
+                _, _, log_base_partition = exact_law(model, 0.0, given)
+                torch.testing.assert_close(
+                    estimate.log_weight_increments.sum(0) + log_base_partition,
+                    estimate.log_weights, rtol=0, atol=1e-5,
+                )
+                self.assertLess(
+                    abs(float(estimate.log_partition) - log_partition),
+                    4 * float(estimate.standard_error), f"{kind} {given}",
+                )
+
+    def test_error_of_the_estimate(self):
+        # By hand. The weights 1, 1 and 2 have the mean 4/3 and the standard deviation
+        # sqrt(1/3), so s = sqrt(1/3) / (4/3 * sqrt(3)) = 1/4; and (1 + 1 + 2)^2 / (1 + 1 + 4)
+        # = 8/3 chains carry the estimate. A common factor of the weights drops out
+        def estimate_of(weights: list[float], scale: float = 0.0) -> PartitionEstimate:
+            log_weights = torch.tensor(weights, dtype=torch.float64).log() + scale
+            return PartitionEstimate(
+                log_partition=torch.logsumexp(log_weights, 0) - math.log(len(weights)),
+                log_weights=log_weights,
+                betas=torch.tensor([0.0, 1.0], dtype=torch.float64),
+                log_weight_increments=log_weights.unsqueeze(0),
+            )
+
+        for scale in (0.0, 7.0, 2000.0):  # exp(2000) overflows: the weights stay logarithms
+            estimate = estimate_of([1.0, 1.0, 2.0], scale)
+            self.assertAlmostEqual(0.25, float(estimate.standard_error), places=9)
+            self.assertAlmostEqual(8 / 3, float(estimate.effective_sample_size), places=9)
+        with self.subTest("Equal weights"):
+            estimate = estimate_of([3.0] * 5)
+            self.assertEqual(0.0, float(estimate.standard_error))
+            self.assertAlmostEqual(5.0, float(estimate.effective_sample_size), places=12)
+        with self.subTest("One weight that carries the mean"):
+            # 99 weights of 1e-9 beside one of 1: one chain in effect, and s = 1 for 100 chains
+            estimate = estimate_of([1e-9] * 99 + [1.0])
+            self.assertAlmostEqual(1.0, float(estimate.effective_sample_size), places=6)
+            self.assertAlmostEqual(1.0, float(estimate.standard_error), places=6)
+        with self.subTest("One chain has no spread to read an error from"):
+            estimate = estimate_of([2.0])
+            self.assertTrue(math.isnan(float(estimate.standard_error)))
+            self.assertEqual(1.0, float(estimate.effective_sample_size))
+
+    def test_standard_error_is_the_spread_over_reruns(self):
+        # While the weights are close together, the standard error that one run states is the
+        # spread of the estimate over runs, and the estimates scatter around the exact value by
+        # that much. Forty runs fix the spread to about a ninth of itself
+        model = build("lateral", seed=5)
+        _, _, log_partition = exact_law(model)
+        estimates = [
+            annealed_importance_sampling(
+                model, betas=torch.linspace(0, 1, 50), num_chains=400, seed=seed
+            )
+            for seed in range(40)
+        ]
+        values = torch.stack([estimate.log_partition for estimate in estimates])
+        errors = torch.stack([estimate.standard_error for estimate in estimates])
+        sizes = torch.stack([estimate.effective_sample_size for estimate in estimates])
+        self.assertAlmostEqual(1.0, float(errors.median() / values.std()), delta=0.35)
+        # a standard normal deviate has a mean absolute value of 0.8
+        deviates = (values - log_partition) / errors
+        self.assertAlmostEqual(0.8, float(deviates.abs().mean()), delta=0.4)
+        self.assertTrue(bool(((sizes > 200) & (sizes <= 400)).all()))
+
+        with self.subTest("Too few inverse temperatures show in the effective sample size"):
+            # one step from the uniform distribution: a few of the 400 weights carry the mean
+            coarse = annealed_importance_sampling(model, betas=[0.0, 1.0], num_chains=400, seed=0)
+            self.assertLess(float(coarse.effective_sample_size), 0.5 * float(sizes.min()))
+            self.assertGreater(float(coarse.standard_error), 2 * float(errors.max()))
 
     def test_log_likelihood(self):
         # With the estimate, the log likelihood of observations is minus their free energy
@@ -586,10 +922,20 @@ class TestAnnealedImportanceSampling(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, message, msg=str(bad)):
                 annealed_importance_sampling(model, betas=bad)
-        with self.assertRaisesRegex(ValueError, "positive integer"):
-            annealed_importance_sampling(model, num_chains=0)
+        for num_chains in (0, 2.5):
+            with self.assertRaisesRegex(ValueError, "`num_chains` should be a positive integer"):
+                annealed_importance_sampling(model, num_chains=num_chains)
         with self.assertRaisesRegex(ValueError, "one per visible unit"):
             annealed_importance_sampling(model, base=torch.zeros(7))
+        with self.assertRaisesRegex(ValueError, "finite linear biases, but 1 of 4 are NaN"):
+            annealed_importance_sampling(model, base=torch.tensor([0.0, math.nan, 0.0, 0.0]))
+        with self.subTest("Biases of the model that are not finite"):
+            # they used to reach torch.bernoulli as invalid probabilities
+            broken = build("restricted")
+            with torch.no_grad():
+                broken.linear[0] = math.nan
+            with self.assertRaisesRegex(ValueError, "linear.*finite"):
+                annealed_importance_sampling(broken, betas=[0.0, 0.5, 1.0], num_chains=4)
         # the arguments come in the order of the sampler's: the model, the ladder, the base model
         estimate = annealed_importance_sampling(model, [0.0, 0.5, 1.0], torch.zeros(4), num_chains=3)
         self.assertEqual((3,), tuple(estimate.log_weights.shape))
@@ -614,6 +960,113 @@ class TestAnnealedImportanceSampling(unittest.TestCase):
         )
         self.assertEqual("cuda", estimate.log_weights.device.type)
         self.assertAlmostEqual(float(estimate.log_partition), log_partition, delta=0.05)
+
+
+class Tied(GraphIndex):
+    """A graph module that is not the model class. All nodes share one linear bias and all edges
+    one quadratic bias, and ``linear`` and ``quadratic`` are derived from the two."""
+
+    def __init__(self, nodes, edges, field: float, coupling: float) -> None:
+        super().__init__(nodes, edges)
+        self.field = torch.nn.Parameter(torch.tensor(field))
+        self.coupling = torch.nn.Parameter(torch.tensor(coupling))
+
+    linear = property(lambda self: self.field.expand(self.n_nodes))
+    quadratic = property(lambda self: self.coupling.expand(self.n_edges))
+
+
+class TestAnyGraphModuleWithBiases(unittest.TestCase):
+    """The samplers read the biases through ``resolve_biases``, so a graph module that holds
+    ``linear`` and ``quadratic`` is sampled whatever its class: here a ring of seven spins with a
+    chord and tied biases, against the enumeration of its 128 states."""
+
+    def setUp(self):
+        nodes = list(range(7))
+        self.model = Tied(nodes, [(i, (i + 1) % 7) for i in nodes] + [(0, 3)], 0.2, -0.4)
+        self.states = every_state(7)
+
+    def law(self, field: float, coupling: float) -> tuple[torch.Tensor, float]:
+        """The probabilities of all states and the logarithm of the partition function, from the
+        energies as sums over nodes and edges."""
+        i, j = self.model.edge_idx_i, self.model.edge_idx_j
+        pairs = (self.states[:, i] * self.states[:, j]).sum(1)
+        energies = (field * self.states.sum(1) + coupling * pairs).double()
+        log_partition = torch.logsumexp(-energies, 0)
+        return torch.exp(-energies - log_partition), float(log_partition)
+
+    def test_block_sampler(self):
+        probabilities, _ = self.law(0.2, -0.4)
+        sampler = BlockSampler(self.model, num_chains=4000, seed=0)
+        self.assertEqual(3, len(sampler.partition))  # an odd ring needs three colours
+        for _ in range(20):
+            sampler.sample(sweeps=5)
+        samples = torch.cat([sampler.sample(sweeps=5) for _ in range(10)])
+        # 40000 rows; eight seeded runs gave distances from 0.015 to 0.019. The same rows lie
+        # 0.12 from the law of the coupling -0.3, so the bound tells the two apart
+        self.assertLess(total_variation(samples, probabilities), 0.05)
+        self.assertGreater(total_variation(samples, self.law(0.2, -0.3)[0]), 0.08)
+
+        with self.subTest("Observed spins and explicit biases"):
+            spins = torch.full((1, 7), torch.nan)
+            spins[0, 0] = 1.0
+            filled = sampler.sample(spins, num_samples=20000, sweeps=30)[0]
+            given = self.states[:, 0] > 0
+            conditional = torch.where(given, probabilities, torch.zeros_like(probabilities))
+            self.assertLess(total_variation(filled, conditional / conditional.sum()), 0.05)
+            explicit = sampler.sample_biases(
+                torch.full((7,), 0.2), torch.full((8,), -0.3), num_samples=20000, sweeps=30
+            )
+            self.assertLess(total_variation(explicit, self.law(0.2, -0.3)[0]), 0.05)
+
+    def test_parallel_tempering(self):
+        probabilities, _ = self.law(0.2, -0.4)
+        sampler = ParallelTemperingSampler(
+            self.model, betas=[0.0, 0.3, 0.6, 1.0], num_chains=4000, seed=1
+        )
+        self.assertEqual((4, 4000, 7), tuple(sampler.replicas.shape))  # every spin is retained
+        sampler.sample(sweeps=100)
+        samples = torch.cat([sampler.sample(sweeps=5) for _ in range(10)])
+        self.assertLess(total_variation(samples, probabilities), 0.05)  # 0.016 to 0.018 in 8 runs
+        self.assertGreater(float(sampler.swap_rates.min()), 0.3)
+        self.assertGreater(sampler.round_trips, 1.0)
+
+        with self.subTest("Every call reads the biases that the module holds now"):
+            with torch.no_grad():
+                self.model.field.fill_(20.0)
+                self.model.coupling.zero_()
+            torch.testing.assert_close(sampler.sample(), -torch.ones(4000, 7))
+
+    def test_annealed_importance_sampling(self):
+        _, log_partition = self.law(0.2, -0.4)
+        estimate = annealed_importance_sampling(
+            self.model, betas=torch.linspace(0, 1, 200), num_chains=1000, seed=2
+        )
+        # eight seeded runs erred by 0.006 at most, with standard errors of 0.004
+        error = abs(float(estimate.log_partition) - log_partition)
+        self.assertLess(error, 0.03)
+        self.assertLess(error, 4 * float(estimate.standard_error))
+        self.assertEqual((199, 1000), tuple(estimate.log_weight_increments.shape))
+        # the base model is uniform over the seven spins, all of them visible
+        torch.testing.assert_close(
+            estimate.log_weight_increments.sum(0) + 7 * math.log(2.0), estimate.log_weights
+        )
+
+    def test_hidden_units_need_the_model_class(self):
+        # What a hidden unit is, and how it is summed out, the model class alone says
+        class WithHidden(Tied):
+            n_hidden = 2
+
+        module = WithHidden(self.model.nodes, self.model.edges, 0.2, -0.4)
+        for build_sampler in (
+            lambda: ParallelTemperingSampler(module, betas=[0.0, 1.0]),
+            lambda: annealed_importance_sampling(module, betas=[0.0, 1.0], num_chains=2),
+        ):
+            with self.assertRaisesRegex(
+                TypeError, "hidden units requires a GraphRestrictedBoltzmannMachine.*WithHidden"
+            ):
+                build_sampler()
+        with self.assertRaisesRegex(TypeError, "only a GraphRestrictedBoltzmannMachine has"):
+            BlockSampler(self.model).complete(torch.ones(1, 7), sweeps=1)
 
 
 if __name__ == "__main__":

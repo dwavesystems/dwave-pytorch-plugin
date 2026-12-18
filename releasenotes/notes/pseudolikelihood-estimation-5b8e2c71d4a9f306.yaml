@@ -2,9 +2,10 @@
 features:
   - |
     New module ``dwave.plugins.torch.pseudolikelihood``: maximum pseudolikelihood estimation of
-    Ising models on a graph, in PyTorch. ``negative_log_pseudolikelihood(graph, spins,
-    linear=None, quadratic=None, reduction="mean")`` is the sum over the nodes of the negative
-    log probability of each spin given all the others, ``sum_i softplus(2 s_i theta_i)`` with
+    Ising models on a graph, in PyTorch.
+    ``negative_log_pseudolikelihood(graph, spins, linear=None, quadratic=None, reduction="mean")``
+    is the sum over the nodes of the negative log probability of each spin given all the
+    others, ``sum_i softplus(2 s_i theta_i)`` with
     ``theta`` the effective fields, for a single model or a batch of models and differentiable
     in the biases, as a training loss or a held-out score; biases that are left out are the
     graph module's own, so a ``GraphRestrictedBoltzmannMachine`` is passed alone.
@@ -13,10 +14,13 @@ features:
     is convex, processing the sample in chunks of ``sample_chunk`` rows so that memory does not
     grow with it, with optional ``l1`` and ``l2`` penalties that bound the estimate on degenerate
     data (a node whose spin, or an edge whose endpoint product, is constant across the sample),
-    which the pure fit refuses; it returns a ``PseudolikelihoodFit`` holding the biases and the
-    diagnostics of the fit (the NLPL, the gradient norm, the iteration and evaluation counts and
-    a convergence flag). ``fit_inverse_temperature(graph, spins, linear=None, quadratic=None,
-    ...)`` is the
+    which the pure fit refuses. Strongly dependent data can leave the estimate undetermined
+    without being degenerate: the pure fit then returns an estimate that depends on where the
+    optimizer stopped, and warns when it finds one of two signs of this. The function returns a
+    ``PseudolikelihoodFit`` holding the biases and the
+    diagnostics of the fit (the NLPL, the first-order optimality measure, the iteration and
+    evaluation counts, a convergence flag and the two signs).
+    ``fit_inverse_temperature(graph, spins, linear=None, quadratic=None, ...)`` is the
     estimator of Raymond, Yarkoni and Andriyash (*Global Warming: Temperature Estimation in
     Annealers*): with the biases held fixed, the inverse temperature at which the spins were
     sampled is the maximizer of the pseudolikelihood over one scale, found by Newton's method on
@@ -30,12 +34,16 @@ features:
     ``GraphIndex.excitation_energies`` are the energies released by single spin flips, twice the
     spin times its effective field, and ``GraphIndex.validate_biases`` and ``validate_spins`` are
     the checks of biases and spins against a graph that the package shares.
-    ``GraphRestrictedBoltzmannMachine.fit_pseudolikelihood(spins, ...)``
-    fits a fully visible model in place. See ``examples/pseudolikelihood.py``.
+    ``model.set_linear(fit.linear)`` and ``model.set_quadratic(fit.quadratic)`` write the
+    estimate of ``fit_pseudolikelihood`` into a fully visible model. See
+    ``examples/pseudolikelihood.py``.
 upgrade:
   - |
-    ``GraphRestrictedBoltzmannMachine.estimate_beta`` and ``Ising.estimate_betas`` are computed
-    by ``fit_inverse_temperature`` and no longer call ``dwave.system.temperatures``; the
-    estimates are the same, computed in float64 on the model's device, for all models of a batch
-    at once. ``Ising.estimate_betas`` returns a ``torch.float64`` tensor and ``inf`` or ``-inf``
-    for a model none or all of whose sampled spins are excited against their effective fields.
+    ``GraphRestrictedBoltzmannMachine.estimate_beta`` and ``Ising.estimate_betas`` are removed.
+    Call ``fit_inverse_temperature(model, spins)``, or
+    ``fit_inverse_temperature(ising, spins, linear=linear, quadratic=quadratic)`` for a layer,
+    and read ``beta``, ``standard_error`` and ``converged`` of the result. The function does not
+    call ``dwave.system.temperatures``; the estimates are the same, computed in float64 on the
+    device of the biases, for all models of a batch at once. ``beta`` is a ``torch.float64``
+    tensor, and ``inf`` or ``-inf`` for a model none or all of whose sampled spins are excited
+    against their effective fields.

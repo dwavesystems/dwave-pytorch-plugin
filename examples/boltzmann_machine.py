@@ -16,6 +16,7 @@ from dwave.graphs import zephyr_coordinates, zephyr_four_color, zephyr_graph
 from torch.optim import SGD
 
 from dwave.plugins.torch.models import GraphRestrictedBoltzmannMachine as GRBM
+from dwave.plugins.torch.pseudolikelihood import fit_inverse_temperature
 from dwave.plugins.torch.samplers import DimodSampler
 from dwave.samplers import SimulatedAnnealingSampler
 from dwave.system import DWaveSampler
@@ -46,8 +47,8 @@ def run(use_qpu: bool, num_reads: int, batch_size: int, n_iterations: int, fully
         )
         h_range = dimod_sampler.properties["h_range"]
         j_range = dimod_sampler.properties["j_range"]
-        # A ball-park estimate used later to scale the Hamiltonian for the QPU such that it is
-        # effectively sampling at, approximately, an effective inverse temperature of one.
+        # A ball-park estimate used later to scale the biases for the QPU such that it samples
+        # at, approximately, an effective inverse temperature of one.
         prefactor = 1.0/6.35
     else:
         # Use an MCMC sampler that can sample from the equilibrium distribution
@@ -79,10 +80,10 @@ def run(use_qpu: bool, num_reads: int, batch_size: int, n_iterations: int, fully
         n_vis = G.number_of_nodes() - len(hidden_nodes)
 
     # Generate fake data to fit the Boltzmann machine to (one column per visible unit)
-    X = 1 - 2.0 * torch.randint(0, 2, (n_iterations, batch_size, n_vis))
+    data = 1 - 2.0 * torch.randint(0, 2, (n_iterations, batch_size, n_vis))
 
     # Instantiate the model and wrap the dimod sampler; the wrapper scales and clips the
-    # Hamiltonian prior to sampling and converts sample sets to tensors.
+    # biases prior to sampling and converts sample sets to tensors.
     grbm = GRBM(G.nodes, G.edges, hidden_nodes)
     sampler = DimodSampler(grbm, dimod_sampler, prefactor=prefactor, linear_range=h_range,
                            quadratic_range=j_range, sample_kwargs=sample_kwargs)
@@ -91,14 +92,16 @@ def run(use_qpu: bool, num_reads: int, batch_size: int, n_iterations: int, fully
     opt_grbm = SGD(grbm.parameters(), 0.1)
 
     # Example of one iteration in a training loop
-    for iteration, x in enumerate(X):
+    for iteration, batch in enumerate(data):
         # Sample from the model
-        s = sampler.sample()
+        samples = sampler.sample()
 
-        # Measure the effective inverse temperature of the sampler. The estimate compares the
-        # samples with the model's own, unscaled biases, so samples drawn with a prefactor give
-        # the sampler's inverse temperature times that prefactor
-        measured_beta = grbm.estimate_beta(s) / sampler.prefactor
+        # Measure the effective inverse temperature of the sampler, with its standard error. The
+        # fit compares the samples with the model's own, unscaled biases, so samples drawn with a
+        # prefactor give the sampler's inverse temperature times that prefactor
+        fit = fit_inverse_temperature(grbm, samples)
+        measured_beta = float(fit.beta) / sampler.prefactor
+        standard_error = float(fit.standard_error) / sampler.prefactor
 
         # Reset the gradients of the model weights
         opt_grbm.zero_grad()
@@ -106,7 +109,7 @@ def run(use_qpu: bool, num_reads: int, batch_size: int, n_iterations: int, fully
         # Compute a quasi-objective---this quasi-objective yields the same gradient as the negative
         # log likelihood of the model. Positive phase: the data are observations of the visible
         # units; the hidden units (if any) are not adjacent, so the objective sums them out exactly
-        quasi = grbm.quasi_objective(x, s)
+        quasi = grbm.quasi_objective(data=batch, samples=samples)
 
         # Backpropagate gradients
         quasi.backward()
@@ -114,12 +117,13 @@ def run(use_qpu: bool, num_reads: int, batch_size: int, n_iterations: int, fully
         # Update model weights with a step of stochastic gradient descent
         opt_grbm.step()
 
-        # Compute the average (absolute) gradient to monitor convergence
+        # Compute the mean absolute gradient to monitor convergence
         avg_grad = (grbm.linear.grad.abs().mean()
                     + grbm.quadratic.grad.abs().mean()) / 2
 
         print(
-            f"Iteration: {iteration}, Average |gradient|: {avg_grad.item():.2f}, Effective inverse temperature: {measured_beta:.4f}"
+            f"Iteration: {iteration}, Average |gradient|: {avg_grad.item():.2f}, Effective inverse "
+            f"temperature: {measured_beta:.3f} (standard error {standard_error:.3f})"
         )
 
 

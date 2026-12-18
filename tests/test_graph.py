@@ -17,6 +17,7 @@ import unittest
 
 import torch
 
+from dwave.plugins.torch import functional
 from dwave.plugins.torch.graph import GraphIndex
 
 # The triangle a, b, c with the dangling node d, in the node order "dbac", so that the node
@@ -33,7 +34,7 @@ SPINS = torch.tensor([[1.0, 1.0, 1.0, 1.0],
                       [1.0, 1.0, -1.0, -1.0]])
 ENERGIES = torch.tensor([4.0, 0.0, 2.0, -2.0])
 # The effective fields h_k + sum_l J_kl s_l of the first and the third configuration; for the
-# third, theta_d = 1 + 3, theta_b = -2 + 1 + 4, theta_a = 3 - 1 - 2 + 3 and theta_c = 0 + 2 + 4
+# third, those of d, b, a and c are 1 + 3, -2 + 1 + 4, 3 - 1 - 2 + 3 and 0 + 2 + 4
 FIELDS_FIRST = torch.tensor([4.0, -5.0, 9.0, -2.0])
 FIELDS_THIRD = torch.tensor([4.0, 3.0, 3.0, 6.0])
 # A second model with the biases negated and the couplings doubled, for batches of models: its
@@ -100,8 +101,9 @@ class TestGraphIndex(unittest.TestCase):
         batched = self.graph.quadratic_matrix(QUADRATIC_2)
         self.assertEqual((2, 4, 4), tuple(batched.shape))
         torch.testing.assert_close(batched[1], 2 * expected)
-        with self.assertRaisesRegex(ValueError, "Expected 4 edge biases"):
-            self.graph.quadratic_matrix(torch.zeros(3))
+        for bad in (torch.zeros(3), torch.tensor(1.0)):
+            with self.assertRaisesRegex(ValueError, "Expected 4 edge biases"):
+                self.graph.quadratic_matrix(bad)
 
     def test_quadratic_from_matrix(self):
         # The inverse of quadratic_matrix: the bias of an edge is read at (smaller index,
@@ -132,7 +134,9 @@ class TestGraphIndex(unittest.TestCase):
                 self.register_buffer("quadratic", QUADRATIC.clone())
 
         model = Model(self.graph.nodes, self.graph.edges)
-        torch.testing.assert_close(model.energy(SPINS), self.graph.energy(SPINS, LINEAR, QUADRATIC))
+        torch.testing.assert_close(
+            model.energy(SPINS), self.graph.energy(SPINS, linear=LINEAR, quadratic=QUADRATIC)
+        )
         torch.testing.assert_close(model.quadratic_matrix(), self.graph.quadratic_matrix(QUADRATIC))
         expected = self.graph.effective_field(SPINS, linear=LINEAR, quadratic=QUADRATIC)
         torch.testing.assert_close(model.effective_field(SPINS), expected)
@@ -146,10 +150,23 @@ class TestGraphIndex(unittest.TestCase):
             torch.testing.assert_close(
                 model.effective_field(SPINS, linear=torch.zeros(4)), expected - LINEAR
             )
+        with self.subTest("A coupling matrix given, the linear biases its own"):
+            matrix = self.graph.quadratic_matrix(QUADRATIC)
+            torch.testing.assert_close(model.effective_field(SPINS, quadratic_matrix=matrix), expected)
+        with self.subTest("Biases of its own are checked like biases that are given"):
+            with torch.no_grad():
+                model.quadratic[2] = torch.nan
+            for call in (
+                lambda: model.energy(SPINS),
+                lambda: model.quadratic_matrix(),
+                lambda: model.effective_field(SPINS),
+            ):
+                with self.assertRaisesRegex(ValueError, "quadratic must hold finite biases; 1 of 4"):
+                    call()
         with self.subTest("A graph without biases of its own"):
             for call in (
                 lambda: self.graph.energy(SPINS),
-                lambda: self.graph.energy(SPINS, LINEAR),
+                lambda: self.graph.energy(SPINS, linear=LINEAR),
                 lambda: self.graph.quadratic_matrix(),
                 lambda: self.graph.effective_field(SPINS),
                 lambda: self.graph.excitation_energies(SPINS, linear=LINEAR),
@@ -157,23 +174,135 @@ class TestGraphIndex(unittest.TestCase):
                 with self.assertRaisesRegex(TypeError, "GraphIndex holds no .* biases of its own"):
                     call()
 
+    def test_biases_are_keywords(self):
+        # A call names its biases: by position, two tensors of one bias per node on a graph
+        # with as many edges as nodes could be swapped without an error
+        with self.assertRaisesRegex(TypeError, "positional"):
+            self.graph.energy(SPINS, LINEAR, QUADRATIC)
+        with self.assertRaisesRegex(TypeError, "positional"):
+            self.graph.effective_field(SPINS, LINEAR, QUADRATIC)
+        with self.assertRaisesRegex(TypeError, "positional"):
+            self.graph.excitation_energies(SPINS, LINEAR, QUADRATIC)
+        torch.testing.assert_close(
+            self.graph.energy(spins=SPINS, quadratic=QUADRATIC, linear=LINEAR), ENERGIES
+        )
+
+    def test_resolve_biases(self):
+        # The biases of a call: those given, and the module's own in place of each one left out
+        class Tied(GraphIndex):
+            """A model with one field for all nodes and one coupling for all edges."""
+
+            def __init__(self, nodes, edges):
+                super().__init__(nodes, edges)
+                self.field = torch.nn.Parameter(torch.tensor(0.1))
+                self.coupling = torch.nn.Parameter(torch.tensor(-0.4))
+
+            @property
+            def linear(self):
+                return self.field.expand(self.n_nodes)
+
+            @property
+            def quadratic(self):
+                return self.coupling.expand(self.n_edges)
+
+        model = Tied(NODES, EDGES)
+        linear, quadratic = model.resolve_biases()
+        torch.testing.assert_close(linear, torch.full((4,), 0.1))
+        torch.testing.assert_close(quadratic, torch.full((4,), -0.4))
+        linear, quadratic = model.resolve_biases(quadratic=QUADRATIC)
+        self.assertIs(quadratic, QUADRATIC)
+        torch.testing.assert_close(linear, torch.full((4,), 0.1))
+        linear, quadratic = model.resolve_biases(LINEAR)
+        self.assertIs(linear, LINEAR)
+        torch.testing.assert_close(quadratic, torch.full((4,), -0.4))
+
+        with self.subTest("A graph without biases of its own returns the ones given"):
+            linear, quadratic = self.graph.resolve_biases(LINEAR_2, QUADRATIC_2)
+            self.assertIs(linear, LINEAR_2)
+            self.assertIs(quadratic, QUADRATIC_2)
+            with self.assertRaisesRegex(TypeError, "GraphIndex holds no linear biases of its own"):
+                self.graph.resolve_biases(quadratic=QUADRATIC)
+            with self.assertRaisesRegex(TypeError, "GraphIndex holds no quadratic biases of its own"):
+                self.graph.resolve_biases(LINEAR)
+
+        with self.subTest("The biases are checked as by validate_biases"):
+            with self.assertRaisesRegex(ValueError, "one per node"):
+                self.graph.resolve_biases(torch.zeros(3), QUADRATIC)
+            with self.assertRaisesRegex(ValueError, "same batch of models"):
+                model.resolve_biases(LINEAR_2)
+            with self.assertRaisesRegex(ValueError, "quadratic must hold finite biases; 1 of 4"):
+                model.resolve_biases(quadratic=torch.tensor([1.0, torch.nan, 3.0, -4.0]))
+            with self.assertRaisesRegex(TypeError, "linear must be a torch.Tensor"):
+                model.resolve_biases(LINEAR.tolist())
+
+        with self.subTest("The own biases of a model whose biases are computed are a model's"):
+            # The spins of the four configurations sum to 4, -4, 0 and 0, and their products
+            # along the four edges to 4, 4, 0 and -2: energies 0.1 times the one minus 0.4
+            # times the other
+            torch.testing.assert_close(model.energy(SPINS), torch.tensor([-1.2, -2.0, 0.0, 0.8]))
+
+    def test_methods_are_the_functions_behind_a_check(self):
+        # Every formula is computed by dwave.plugins.torch.functional; a method checks its
+        # arguments and lays them out for the function, and adds nothing to the result
+        matrix = self.graph.quadratic_matrix(QUADRATIC)
+        idx = torch.tensor([2, 0])
+        partial = SPINS.clone()
+        partial[1, 3] = torch.nan
+        zeroed = torch.nan_to_num(partial, nan=0.0)
+        edges = self.graph.edge_idx_i, self.graph.edge_idx_j
+        self.assertTrue(torch.equal(
+            self.graph.energy(SPINS, linear=LINEAR, quadratic=QUADRATIC), functional.energy(SPINS, LINEAR, matrix)
+        ))
+        self.assertTrue(torch.equal(
+            self.graph.effective_field(partial, linear=LINEAR, quadratic_matrix=matrix, idx=idx),
+            functional.effective_field(zeroed, LINEAR, matrix, idx),
+        ))
+        self.assertTrue(torch.equal(
+            self.graph.effective_field(partial, linear=LINEAR, quadratic=QUADRATIC, idx=idx),
+            functional.scattered_effective_field(zeroed, LINEAR, QUADRATIC, *edges, idx),
+        ))
+        self.assertTrue(torch.equal(
+            self.graph.sufficient_statistics(SPINS), functional.sufficient_statistics(SPINS, *edges)
+        ))
+        self.assertTrue(torch.equal(
+            self.graph.moments(SPINS), functional.moments(SPINS, *edges)
+        ))
+        fields = functional.scattered_effective_field(SPINS, LINEAR, QUADRATIC, *edges)
+        self.assertTrue(torch.equal(
+            self.graph.excitation_energies(SPINS, linear=LINEAR, quadratic=QUADRATIC),
+            functional.excitation_energies(SPINS, fields),
+        ))
+        with self.subTest("A batch of models: the biases get the dimension that the samples have"):
+            spins = SPINS.expand(2, 4, 4)
+            matrices = self.graph.quadratic_matrix(QUADRATIC_2)
+            self.assertTrue(torch.equal(
+                self.graph.energy(spins, linear=LINEAR_2, quadratic=QUADRATIC_2),
+                functional.energy(spins, LINEAR_2[:, None, :], matrices),
+            ))
+            self.assertTrue(torch.equal(
+                self.graph.effective_field(spins, linear=LINEAR_2, quadratic=QUADRATIC_2),
+                functional.scattered_effective_field(
+                    spins, LINEAR_2[:, None, :], QUADRATIC_2[:, None, :], *edges
+                ),
+            ))
+
     def test_energy(self):
-        torch.testing.assert_close(self.graph.energy(SPINS, LINEAR, QUADRATIC), ENERGIES)
+        torch.testing.assert_close(self.graph.energy(SPINS, linear=LINEAR, quadratic=QUADRATIC), ENERGIES)
 
         with self.subTest("A single configuration"):
-            torch.testing.assert_close(self.graph.energy(SPINS[2], LINEAR, QUADRATIC), ENERGIES[2])
+            torch.testing.assert_close(self.graph.energy(SPINS[2], linear=LINEAR, quadratic=QUADRATIC), ENERGIES[2])
 
         with self.subTest("Unbatched biases apply to spins of any leading shape"):
-            energies = self.graph.energy(SPINS.reshape(2, 2, 4), LINEAR, QUADRATIC)
+            energies = self.graph.energy(SPINS.reshape(2, 2, 4), linear=LINEAR, quadratic=QUADRATIC)
             torch.testing.assert_close(energies, ENERGIES.reshape(2, 2))
 
         with self.subTest("A batch of models with M configurations each"):
             spins = torch.stack([SPINS[:2], SPINS[2:]])  # the first two, and the last two
-            energies = self.graph.energy(spins, LINEAR_2, QUADRATIC_2)
+            energies = self.graph.energy(spins, linear=LINEAR_2, quadratic=QUADRATIC_2)
             torch.testing.assert_close(energies, torch.stack([ENERGIES[:2], ENERGIES_2[2:]]))
 
         with self.subTest("A batch of models with one configuration each"):
-            energies = self.graph.energy(SPINS[[0, 2]], LINEAR_2, QUADRATIC_2)
+            energies = self.graph.energy(SPINS[[0, 2]], linear=LINEAR_2, quadratic=QUADRATIC_2)
             torch.testing.assert_close(energies, torch.stack([ENERGIES[0], ENERGIES_2[2]]))
 
     def test_energy_validation(self):
@@ -181,11 +310,148 @@ class TestGraphIndex(unittest.TestCase):
         # Broadcasting would silently return (2, 2, 2) energies
         for linear, quadratic in ((LINEAR, QUADRATIC_2), (LINEAR_2, QUADRATIC)):
             with self.assertRaisesRegex(ValueError, "same batch of models"):
-                self.graph.energy(spins, linear, quadratic)
+                self.graph.energy(spins, linear=linear, quadratic=quadratic)
         with self.assertRaisesRegex(ValueError, "one per node"):
-            self.graph.energy(spins, torch.zeros(2, 3), QUADRATIC_2)
-        with self.assertRaisesRegex(ValueError, "Expected 4 edge biases"):
-            self.graph.energy(spins, LINEAR_2, torch.zeros(2, 3))
+            self.graph.energy(spins, linear=torch.zeros(2, 3), quadratic=QUADRATIC_2)
+        with self.assertRaisesRegex(ValueError, "one per edge"):
+            self.graph.energy(spins, linear=LINEAR_2, quadratic=torch.zeros(2, 3))
+        with self.subTest("Biases that are not finite, floating or of one dtype"):
+            with self.assertRaisesRegex(ValueError, "linear must hold finite biases; 1 of 4"):
+                self.graph.energy(SPINS, linear=torch.tensor([1.0, torch.nan, 3.0, 0.0]), quadratic=QUADRATIC)
+            with self.assertRaisesRegex(ValueError, "quadratic must have a floating dtype"):
+                self.graph.energy(SPINS, linear=LINEAR, quadratic=torch.tensor([1, 2, 3, -4]))
+            with self.assertRaisesRegex(ValueError, "linear and quadratic must have the same dtype"):
+                self.graph.energy(SPINS, linear=LINEAR, quadratic=QUADRATIC.double())
+
+    def test_energy_checks_spins(self):
+        # Anything but spins raises. Bits would get an energy of their own without an error: the
+        # third configuration as bits, (1, 0, 1, 0), has 1 + 3 + 3 = 7 where the spins have 2
+        def energy(spins):
+            return self.graph.energy(spins, linear=LINEAR, quadratic=QUADRATIC)
+
+        with self.assertRaisesRegex(ValueError, "^spins must hold only -1 and .1, but holds 0s and 1s"):
+            energy((SPINS + 1) / 2)
+        for dtype in (torch.int64, torch.int8, torch.bool):
+            with self.assertRaisesRegex(ValueError, "^spins must have a floating dtype"):
+                energy(SPINS.to(dtype))
+        with self.assertRaisesRegex(TypeError, "^spins must be a torch.Tensor, got list"):
+            energy(SPINS.tolist())
+        for bad in (SPINS[:, :3], torch.ones(2, 5), torch.tensor(1.0)):
+            with self.assertRaisesRegex(ValueError, "^spins must have"):
+                energy(bad)
+        for value in (0.5, 3.0, 0.0, torch.nan, torch.inf):
+            broken = SPINS.clone()
+            broken[1, 2] = value
+            with self.assertRaisesRegex(ValueError, "^spins must hold only -1 and .1; 1 of 16"):
+                energy(broken)
+
+        with self.subTest("A batch of models needs spins batched like the biases"):
+            # Five configurations under two models: neither one per model nor (2, M, 4)
+            with self.assertRaisesRegex(ValueError, r"^spins must have shape \(2, 'M', 4\) or \(2, 4\)"):
+                self.graph.energy(torch.ones(5, 4), linear=LINEAR_2, quadratic=QUADRATIC_2)
+            with self.assertRaisesRegex(ValueError, "batched like the biases"):
+                self.graph.energy(torch.ones(3, 2, 5, 4), linear=LINEAR_2, quadratic=QUADRATIC_2)
+
+        with self.subTest("An empty batch has no energies"):
+            self.assertEqual((0,), tuple(energy(SPINS[:0]).shape))
+
+    def test_spins_of_another_floating_dtype_are_converted(self):
+        # Exact for -1 and +1: the results are those of spins in the dtype of the biases
+        for dtype in (torch.float64, torch.float16):
+            with self.subTest(dtype=dtype):
+                energies = self.graph.energy(SPINS.to(dtype), linear=LINEAR, quadratic=QUADRATIC)
+                self.assertEqual(torch.float32, energies.dtype)
+                torch.testing.assert_close(energies, ENERGIES)
+                fields = self.graph.effective_field(SPINS.to(dtype), linear=LINEAR, quadratic=QUADRATIC)
+                self.assertEqual(torch.float32, fields.dtype)
+                torch.testing.assert_close(fields[2], FIELDS_THIRD)
+                excitations = self.graph.excitation_energies(
+                    SPINS[2].to(dtype), linear=LINEAR, quadratic=QUADRATIC
+                )
+                self.assertEqual(torch.float32, excitations.dtype)
+                torch.testing.assert_close(excitations, torch.tensor([8.0, -6.0, 6.0, -12.0]))
+        with self.subTest("Biases in double precision, spins in single"):
+            energies = self.graph.energy(SPINS, linear=LINEAR.double(), quadratic=QUADRATIC.double())
+            self.assertEqual(torch.float64, energies.dtype)
+            torch.testing.assert_close(energies, ENERGIES.double())
+        with self.subTest("The statistics and the moments have no biases: the dtype of the spins"):
+            self.assertEqual(torch.float64, self.graph.sufficient_statistics(SPINS.double()).dtype)
+            self.assertEqual(torch.float64, self.graph.moments(SPINS.double()).dtype)
+
+    def test_sufficient_statistics(self):
+        # The spins (s_d, s_b, s_a, s_c) followed by their products along ab, ac, ad, bc
+        expected = torch.tensor([[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                                 [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0],
+                                 [1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0],
+                                 [1.0, 1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0]])
+        torch.testing.assert_close(self.graph.sufficient_statistics(SPINS), expected)
+        # The energy is linear in the biases, with the statistics as coefficients
+        torch.testing.assert_close(expected @ torch.cat([LINEAR, QUADRATIC]), ENERGIES)
+        self.assertEqual((2, 2, 8), tuple(self.graph.sufficient_statistics(SPINS.reshape(2, 2, 4)).shape))
+        with self.subTest("Spins are checked"):
+            with self.assertRaisesRegex(ValueError, "these are bits"):
+                self.graph.sufficient_statistics((SPINS + 1) / 2)
+            with self.assertRaisesRegex(ValueError, "^spins must have a floating dtype"):
+                self.graph.sufficient_statistics(SPINS.long())
+            # Six columns on four nodes used to return ten columns of products
+            for bad in (torch.ones(2, 6), torch.ones(2, 3)):
+                with self.assertRaisesRegex(ValueError, "one column for each of the 4 variables"):
+                    self.graph.sufficient_statistics(bad)
+            with self.assertRaisesRegex(TypeError, "torch.Tensor"):
+                self.graph.sufficient_statistics(SPINS.tolist())
+
+    def test_moments(self):
+        # The mean spins (s_d, s_b, s_a, s_c) of the four configurations, then their mean
+        # products along ab, ac, ad, bc: the columns of test_sufficient_statistics, averaged
+        expected = torch.tensor([0.5, 0.0, 0.0, -0.5, 0.0, 0.5, 0.5, 0.5])
+        moments = self.graph.moments(SPINS)
+        self.assertEqual((8,), tuple(moments.shape))
+        torch.testing.assert_close(moments, expected)
+        torch.testing.assert_close(moments, self.graph.sufficient_statistics(SPINS).mean(0))
+        # The mean energy is linear in the biases, with the moments as coefficients
+        torch.testing.assert_close(moments @ torch.cat([LINEAR, QUADRATIC]), ENERGIES.mean())
+
+        with self.subTest("All leading dimensions are averaged over"):
+            torch.testing.assert_close(self.graph.moments(SPINS.reshape(2, 2, 4)), expected)
+            torch.testing.assert_close(
+                self.graph.moments(SPINS[2]), self.graph.sufficient_statistics(SPINS[2])
+            )
+
+        with self.subTest("A sparse graph, whose moments are summed over the edges"):
+            # 400 nodes on a ring: 400 ** 2 is above 100 times the 400 edges
+            ring = GraphIndex(range(400), [(k, (k + 1) % 400) for k in range(400)])
+            generator = torch.Generator().manual_seed(0)
+            spins = 2.0 * torch.randint(0, 2, (37, 400), generator=generator) - 1
+            torch.testing.assert_close(
+                ring.moments(spins), ring.sufficient_statistics(spins).mean(0), rtol=0, atol=1e-6
+            )
+
+        with self.subTest("Expectations of spins are accepted, with gradients"):
+            relaxed = (0.5 * SPINS).requires_grad_()
+            moments = self.graph.moments(relaxed)
+            torch.testing.assert_close(moments[:4], 0.5 * expected[:4])
+            torch.testing.assert_close(moments[4:], 0.25 * expected[4:])
+            # d/ds_a of the mean of s_a s_b is s_b over the number of configurations
+            grad, = torch.autograd.grad(moments[4], relaxed)
+            torch.testing.assert_close(grad[:, 2], 0.5 * SPINS[:, 1] / 4)
+
+        with self.subTest("Anything but spins or their expectations raises"):
+            with self.assertRaisesRegex(ValueError, "^spins must hold spins or soft spins.*these are bits"):
+                self.graph.moments((SPINS + 1) / 2)
+            with self.assertRaisesRegex(ValueError, r"^spins must hold values in \[-1, 1\]"):
+                self.graph.moments(2 * SPINS)
+            with self.assertRaisesRegex(ValueError, "^spins must hold finite values"):
+                self.graph.moments(SPINS * torch.tensor([1.0, torch.nan, 1.0, 1.0]))
+            with self.assertRaisesRegex(ValueError, "^spins must have a floating dtype"):
+                self.graph.moments(SPINS.long())
+            with self.assertRaisesRegex(TypeError, "^spins must be a torch.Tensor, got list"):
+                self.graph.moments(SPINS.tolist())
+            for bad in (torch.ones(2, 6), torch.ones(2, 3)):
+                with self.assertRaisesRegex(ValueError, "one column for each of the 4 variables"):
+                    self.graph.moments(bad)
+            # A mean over no configuration would be NaN
+            with self.assertRaisesRegex(ValueError, r"^spins must hold at least one configuration.*\(0, 4\)"):
+                self.graph.moments(SPINS[:0])
 
     def test_effective_field(self):
         fields = self.graph.effective_field(SPINS, linear=LINEAR, quadratic=QUADRATIC)
@@ -194,8 +460,9 @@ class TestGraphIndex(unittest.TestCase):
         torch.testing.assert_close(fields[2], FIELDS_THIRD)
 
         with self.subTest("The fields are the gradients of the energy"):
-            x = SPINS.clone().requires_grad_()
-            grad, = torch.autograd.grad(self.graph.energy(x, LINEAR, QUADRATIC).sum(), x)
+            spins = SPINS.clone().requires_grad_()
+            energies = self.graph.energy(spins, linear=LINEAR, quadratic=QUADRATIC)
+            grad, = torch.autograd.grad(energies.sum(), spins)
             torch.testing.assert_close(grad, fields)
 
         with self.subTest("A single configuration"):
@@ -209,7 +476,8 @@ class TestGraphIndex(unittest.TestCase):
 
         with self.subTest("Unknown spins contribute nothing to the fields"):
             unknown = SPINS[2].clone()
-            unknown[1] = torch.nan  # s_b is unknown: theta_a loses 1 * s_b, theta_c loses -4 * s_b
+            # s_b is unknown: the field of a loses 1 * s_b and the field of c loses -4 * s_b
+            unknown[1] = torch.nan
             fields_unknown = self.graph.effective_field(unknown, linear=LINEAR, quadratic=QUADRATIC)
             torch.testing.assert_close(fields_unknown, torch.tensor([4.0, 3.0, 4.0, 2.0]))
 
@@ -247,6 +515,62 @@ class TestGraphIndex(unittest.TestCase):
             self.graph.effective_field(spins, quadratic=QUADRATIC)
         with self.assertRaisesRegex(ValueError, "not both"):
             self.graph.effective_field(spins, linear=LINEAR_2, quadratic=QUADRATIC_2, quadratic_matrix=coupling)
+
+        with self.subTest("A coupling matrix of another shape or dtype"):
+            matrix = self.graph.quadratic_matrix(QUADRATIC)
+            for bad in (torch.zeros(3, 3), torch.zeros(4), matrix[:, :3]):
+                with self.assertRaisesRegex(ValueError, r"quadratic_matrix must have shape \(\.\.\., 4, 4\)"):
+                    self.graph.effective_field(SPINS, linear=LINEAR, quadratic_matrix=bad)
+            with self.assertRaisesRegex(ValueError, "linear and quadratic_matrix must have the same dtype"):
+                self.graph.effective_field(SPINS, linear=LINEAR, quadratic_matrix=matrix.double())
+            with self.assertRaisesRegex(ValueError, "quadratic_matrix must have a floating dtype"):
+                self.graph.effective_field(SPINS, linear=LINEAR, quadratic_matrix=matrix.long())
+            with self.assertRaisesRegex(TypeError, "quadratic_matrix must be a torch.Tensor"):
+                self.graph.effective_field(SPINS, linear=LINEAR, quadratic_matrix=matrix.tolist())
+
+        with self.subTest("Biases that are not finite"):
+            with self.assertRaisesRegex(ValueError, "quadratic must hold finite biases; 1 of 4"):
+                self.graph.effective_field(
+                    SPINS, linear=LINEAR, quadratic=torch.tensor([1.0, 2.0, torch.inf, -4.0])
+                )
+
+    def test_effective_field_checks_spins(self):
+        # Both the scatters over the edges and the dense product check the spins; the methods
+        # that are built on the fields check them through it
+        matrix = self.graph.quadratic_matrix(QUADRATIC)
+        calls = {
+            "per-edge biases": lambda spins: self.graph.effective_field(
+                spins, linear=LINEAR, quadratic=QUADRATIC
+            ),
+            "coupling matrix": lambda spins: self.graph.effective_field(
+                spins, linear=LINEAR, quadratic_matrix=matrix
+            ),
+            "excitation energies": lambda spins: self.graph.excitation_energies(
+                spins, linear=LINEAR, quadratic=QUADRATIC
+            ),
+        }
+        unknown = "^spins must hold only -1, .1 and NaN"
+        for label, call in calls.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, f"{unknown} .an unknown spin., but holds 0s and 1s"):
+                    call((SPINS + 1) / 2)
+                with self.assertRaisesRegex(ValueError, "^spins must have a floating dtype"):
+                    call(SPINS.long())
+                with self.assertRaisesRegex(TypeError, "^spins must be a torch.Tensor"):
+                    call(SPINS.tolist())
+                with self.assertRaisesRegex(ValueError, "one column for each of the 4 variables"):
+                    call(SPINS[:, :3])
+                with self.assertRaisesRegex(ValueError, f"{unknown}"):
+                    call(0.5 * SPINS)
+                # An infinite entry used to count as the largest finite number: a huge field
+                for value in (torch.inf, -torch.inf):
+                    broken = SPINS.clone()
+                    broken[0, 1] = value
+                    with self.assertRaisesRegex(ValueError, f"{unknown}.*; 1 of 16 entries"):
+                        call(broken)
+        with self.subTest("A batch of models needs spins batched like the biases"):
+            with self.assertRaisesRegex(ValueError, "batched like the biases"):
+                self.graph.effective_field(torch.ones(5, 4), linear=LINEAR_2, quadratic=QUADRATIC_2)
 
     def test_effective_field_scatter(self):
         # Per-edge biases take the scatters over the edges, which give the fields of the dense
@@ -292,8 +616,9 @@ class TestGraphIndex(unittest.TestCase):
             for k in range(4):
                 flipped = SPINS[2].clone()
                 flipped[k] = -flipped[k]
-                energy = self.graph.energy(SPINS[2], LINEAR, QUADRATIC)
-                torch.testing.assert_close(energies[k], energy - self.graph.energy(flipped, LINEAR, QUADRATIC))
+                energy = self.graph.energy(SPINS[2], linear=LINEAR, quadratic=QUADRATIC)
+                after = self.graph.energy(flipped, linear=LINEAR, quadratic=QUADRATIC)
+                torch.testing.assert_close(energies[k], energy - after)
 
         with self.subTest("The arguments of effective_field"):
             batched = self.graph.excitation_energies(
@@ -311,18 +636,49 @@ class TestGraphIndex(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same batch of models"):
             self.graph.validate_biases(LINEAR_2, QUADRATIC)
 
+        with self.subTest("Biases must be finite"):
+            for value in (torch.nan, torch.inf, -torch.inf):
+                linear, quadratic = LINEAR_2.clone(), QUADRATIC_2.clone()
+                linear[1, 2] = quadratic[0, 3] = quadratic[1, 0] = value
+                with self.assertRaisesRegex(ValueError, "linear must hold finite biases; 1 of 8"):
+                    self.graph.validate_biases(linear, QUADRATIC_2)
+                with self.assertRaisesRegex(ValueError, "quadratic must hold finite biases; 2 of 8"):
+                    self.graph.validate_biases(LINEAR_2, quadratic)
+            # Biases that require gradients are checked like any others
+            self.graph.validate_biases(LINEAR.clone().requires_grad_(), QUADRATIC.clone().requires_grad_())
+
+        with self.subTest("Biases must be floating tensors of one dtype"):
+            with self.assertRaisesRegex(ValueError, "linear must have a floating dtype, got torch.int64"):
+                self.graph.validate_biases(torch.tensor([1, -2, 3, 0]), QUADRATIC)
+            with self.assertRaisesRegex(ValueError, "quadratic must have a floating dtype, got torch.bool"):
+                self.graph.validate_biases(LINEAR, QUADRATIC > 0)
+            with self.assertRaisesRegex(ValueError, "must have the same dtype, got torch.float32 and torch.float64"):
+                self.graph.validate_biases(LINEAR, QUADRATIC.double())
+            self.assertEqual(torch.Size([]), self.graph.validate_biases(LINEAR.double(), QUADRATIC.double()))
+            with self.assertRaisesRegex(TypeError, "linear must be a torch.Tensor, got list"):
+                self.graph.validate_biases(LINEAR.tolist(), QUADRATIC)
+            with self.assertRaisesRegex(TypeError, "quadratic must be a torch.Tensor, got NoneType"):
+                self.graph.validate_biases(LINEAR, None)
+
     def test_validate_spins(self):
         self.graph.validate_spins(SPINS)
         self.graph.validate_spins(SPINS.reshape(2, 2, 4), torch.Size([2]))
         self.graph.validate_spins(SPINS.reshape(2, 2, 4), torch.Size([]))  # unbatched biases
-        self.graph.validate_spins(0.5 * SPINS, values=False)
+        with self.assertRaisesRegex(ValueError, r"only -1 and \+1"):
+            self.graph.validate_spins(0.5 * SPINS)
+        with self.assertRaisesRegex(ValueError, "these are bits"):
+            self.graph.validate_spins((SPINS + 1) / 2)
+        with self.assertRaisesRegex(ValueError, "floating dtype"):
+            self.graph.validate_spins(SPINS.long())
+        with self.assertRaisesRegex(TypeError, "torch.Tensor"):
+            self.graph.validate_spins(SPINS.tolist())
         with self.assertRaisesRegex(ValueError, r"spins must have shape \(\.\.\., M, 4\)"):
             self.graph.validate_spins(SPINS[0])
         with self.assertRaisesRegex(ValueError, "batched like the biases"):
             self.graph.validate_spins(SPINS.reshape(2, 2, 4), torch.Size([3]))
         with self.assertRaisesRegex(ValueError, "At least one sample"):
             self.graph.validate_spins(SPINS[:0])
-        with self.assertRaisesRegex(ValueError, "±1 values"):
+        with self.assertRaisesRegex(ValueError, r"only -1 and \+1"):
             self.graph.validate_spins(0.5 * SPINS)
 
     def test_edgeless(self):
@@ -334,7 +690,7 @@ class TestGraphIndex(unittest.TestCase):
         torch.testing.assert_close(graph.quadratic_matrix(torch.zeros(0)), torch.zeros(2, 2))
         with self.subTest("The energy is the linear term alone"):
             spins, linear = torch.tensor([[1.0, -1.0], [1.0, 1.0]]), torch.tensor([0.5, 2.0])
-            energies = graph.energy(spins, linear, torch.zeros(0))
+            energies = graph.energy(spins, linear=linear, quadratic=torch.zeros(0))
             torch.testing.assert_close(energies, torch.tensor([-1.5, 2.5]))
 
     def test_validation(self):

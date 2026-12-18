@@ -52,19 +52,25 @@ Exchanges of visible spins alone are accepted at least as often as exchanges of 
 be, and the weights have a lower variance. When hidden units are adjacent, every spin is
 retained and :math:`F_\beta` is the exponent of :math:`P_\beta` itself. :func:`tempering_ladder`
 gives a ladder of inverse temperatures.
+
+Both follow the biases that the model holds itself, its ``linear`` and ``quadratic`` tensors.
+A :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine` holds them as its
+parameters, and any other graph module that holds the two tensors is tempered alike, as a model
+without hidden units: hidden units exist in the model class alone.
 """
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 
 import torch
 
-from dwave.plugins.torch.models.boltzmann_machine import (
-    GraphRestrictedBoltzmannMachine,
-    _log_two_cosh,
-)
+from dwave.plugins.torch import functional
+from dwave.plugins.torch.graph import GraphIndex
+from dwave.plugins.torch.models.boltzmann_machine import GraphRestrictedBoltzmannMachine
+from dwave.plugins.torch.samplers.base import TorchSampler
 from dwave.plugins.torch.samplers.block_spin_sampler import BlockSampler
 
 __all__ = [
@@ -119,6 +125,21 @@ def tempering_ladder(uniform: int = 32, hot: int = 4) -> torch.Tensor:
     return ladder
 
 
+def _positive_int(value: object, name: str) -> int:
+    """The count ``value`` of the argument ``name`` as an ``int``.
+
+    Raises:
+        ValueError: If ``value`` is not an integer of at least 1.
+    """
+    try:
+        count = operator.index(value)
+    except TypeError:
+        count = 0
+    if count < 1:
+        raise ValueError(f"`{name}` should be a positive integer, got {value!r}.")
+    return count
+
+
 def _validate_betas(
     betas: Iterable[float], first: float | None, last: float | None
 ) -> torch.Tensor:
@@ -139,29 +160,50 @@ def _validate_betas(
     return betas
 
 
-def _require_model(model: object) -> GraphRestrictedBoltzmannMachine:
-    if not isinstance(model, GraphRestrictedBoltzmannMachine):
-        raise TypeError(
-            "Tempered sampling follows the biases of a GraphRestrictedBoltzmannMachine, got a "
-            f"{type(model).__name__}."
-        )
-    return model
+def _own_biases(model: object) -> tuple[torch.Tensor, torch.Tensor]:
+    """The linear and the quadratic biases that a tempered path follows: those that ``model``
+    holds itself, detached and checked by
+    :meth:`~dwave.plugins.torch.graph.GraphIndex.resolve_biases`.
+
+    Raises:
+        TypeError: If ``model`` is not a graph module that holds biases of its own.
+        ValueError: If a bias is not finite.
+    """
+    if isinstance(model, GraphIndex):
+        try:
+            linear, quadratic = model.resolve_biases()
+        except TypeError:
+            pass
+        else:
+            return linear.detach(), quadratic.detach()
+    raise TypeError(
+        "Tempered sampling follows the biases that a model holds itself, as a "
+        f"GraphRestrictedBoltzmannMachine holds its parameters; a {type(model).__name__} holds "
+        "none."
+    )
 
 
 def _path_layout(
-    model: GraphRestrictedBoltzmannMachine,
+    model: GraphIndex,
     partition: list[torch.Tensor],
     base: torch.Tensor | None,
+    like: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor], bool, torch.Tensor]:
     """The bookkeeping of the path that depends on the graph alone.
 
     Args:
-        model (GraphRestrictedBoltzmannMachine): The model.
+        model (GraphIndex): The model: a
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`, with its
+            visible and hidden units, or another graph module, all of whose nodes are visible.
         partition (list[torch.Tensor]): Blocks of node indices of a proper colouring.
         base (torch.Tensor, optional): Linear biases of the base model, one per visible unit.
+        like (torch.Tensor): A tensor with the device and the dtype of the model's biases.
 
     Raises:
-        ValueError: If ``base`` does not hold one finite bias per visible unit.
+        TypeError: If ``model`` declares hidden units and is not a
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`.
+        ValueError: If ``base`` does not hold one bias per visible unit, or a bias that is not
+            finite.
 
     Returns:
         tuple: The indices of the spins a chain retains (the visible units when the hidden units
@@ -170,12 +212,18 @@ def _path_layout(
         together, as positions among the retained spins; whether any edge joins two retained
         spins; and the linear biases of the base model on the retained spins.
     """
-    device, dtype = model.linear.device, model.linear.dtype
-    if model.n_hidden and not model.connected_hidden:
-        retained, summed, lateral = model.visible_idx, model.hidden_idx, model.connected_visible
-    else:
-        retained = torch.arange(model.n_nodes, device=device)
-        summed, lateral = retained[:0], model.n_edges > 0
+    device, dtype = like.device, like.dtype
+    every = torch.arange(model.n_nodes, device=device)
+    visible, retained, summed, lateral = every, every, every[:0], model.n_edges > 0
+    if isinstance(model, GraphRestrictedBoltzmannMachine):
+        visible = model.visible_idx
+        if model.n_hidden and not model.connected_hidden:
+            retained, summed, lateral = visible, model.hidden_idx, model.connected_visible
+    elif getattr(model, "n_hidden", 0):
+        raise TypeError(
+            "Tempering a model with hidden units requires a GraphRestrictedBoltzmannMachine, "
+            f"which says how they are summed out; got a {type(model).__name__}."
+        )
     position = torch.full((model.n_nodes,), -1, dtype=torch.long, device=device)
     position[retained] = torch.arange(retained.numel(), device=device)
     groups = [position[block.to(device)] for block in partition]
@@ -185,40 +233,47 @@ def _path_layout(
     base_retained = torch.zeros(retained.numel(), dtype=dtype, device=device)
     if base is not None:
         base = torch.as_tensor(base).detach()
-        if tuple(base.shape) != (model.n_visible,) or not bool(base.isfinite().all()):
+        if tuple(base.shape) != (visible.numel(),):
             raise ValueError(
-                f"`base` should hold {model.n_visible} finite linear biases (one per visible "
+                f"`base` should hold {visible.numel()} finite linear biases (one per visible "
                 f"unit), got shape {tuple(base.shape)}."
             )
-        base_retained[position[model.visible_idx]] = base.to(device=device, dtype=dtype)
+        finite = base.isfinite()
+        if not bool(finite.all()):
+            raise ValueError(
+                f"`base` should hold finite linear biases, but {int((~finite).sum())} of "
+                f"{base.numel()} are NaN or infinite. A mean of exactly -1 or +1 has no finite "
+                "bias: clamp the means first, as in `-torch.atanh(m.clamp(-0.98, 0.98))`."
+            )
+        base_retained[position[visible]] = base.to(device=device, dtype=dtype)
     return retained, summed, groups, lateral, base_retained
 
 
-def _draw(logits: torch.Tensor, generator: torch.Generator | None) -> torch.Tensor:
-    """Spins that are ``+1`` with probability ``sigmoid(logits)``."""
-    return 2.0 * torch.bernoulli(torch.sigmoid(logits), generator=generator) - 1.0
-
-
 class _TemperedPath:
-    """The path from the base model to the model at the model's current biases: the free
-    energies of the retained spins, and the block-Gibbs sweep that leaves the distribution at
-    one inverse temperature invariant.
+    """The path from the base model to the model at given biases: the free energies of the
+    retained spins, and the block-Gibbs sweep that leaves the distribution at one inverse
+    temperature invariant. The formulas and the sweep are those of
+    :mod:`dwave.plugins.torch.functional`; the term of the base model is added here.
 
     The biases are read once, as dense blocks, when the path is built: build it anew after the
     biases change. Retained spins are tensors of shape ``(..., R)`` in the order of ``retained``.
+
+    Args:
+        linear (torch.Tensor): The linear biases of the model, checked and detached.
+        matrix (torch.Tensor): The coupling matrix of its quadratic biases.
+        retained, summed, groups, lateral, base: The layout of :func:`_path_layout`.
     """
 
     def __init__(
         self,
-        model: GraphRestrictedBoltzmannMachine,
+        linear: torch.Tensor,
+        matrix: torch.Tensor,
         retained: torch.Tensor,
         summed: torch.Tensor,
         groups: list[torch.Tensor],
         lateral: bool,
         base: torch.Tensor,
     ) -> None:
-        linear = model.linear.detach()
-        matrix = model.quadratic_matrix(model.quadratic.detach())
         self.groups = groups
         self.base = base
         self.linear_retained, self.linear_summed = linear[retained], linear[summed]
@@ -234,7 +289,7 @@ class _TemperedPath:
     def log_base_partition(self) -> float:
         """Logarithm of the partition function at inverse temperature 0: independent retained
         spins with the biases of the base model, and uniform hidden units."""
-        retained = _log_two_cosh(self.base.double()).sum()
+        retained = functional.log_two_cosh(self.base.double()).sum()
         return float(retained) + self.linear_summed.numel() * math.log(2.0)
 
     def terms(self, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -251,12 +306,9 @@ class _TemperedPath:
             in ``torch.float64``, and the effective fields of the summed-out hidden units, of
             shape ``(..., H)``.
         """
-        local = self.linear_retained
-        if self.lateral is not None:
-            local = local + 0.5 * (v @ self.lateral)  # every edge sits at two positions
-        energy = (v * local).double().sum(-1)
-        base_energy = (v * self.base).double().sum(-1)
-        fields = self.linear_summed + v @ self.to_summed
+        energy = functional.energy(v, self.linear_retained, self.lateral, dtype=torch.float64)
+        base_energy = functional.energy(v, self.base, dtype=torch.float64)
+        fields = functional.effective_field(v, self.linear_summed, self.to_summed)
         return base_energy, energy, fields
 
     @staticmethod
@@ -264,10 +316,11 @@ class _TemperedPath:
         terms: tuple[torch.Tensor, torch.Tensor, torch.Tensor], beta: torch.Tensor
     ) -> torch.Tensor:
         """Free energies at inverse temperatures ``beta`` (``torch.float64``, broadcasting
-        against the leading dimensions) of retained spins with the given :meth:`terms`."""
+        against the leading dimensions) of retained spins with the given :meth:`terms`: the
+        free energy of the model at ``beta`` plus ``1 - beta`` times the energy under the base
+        model."""
         base_energy, energy, fields = terms
-        summed = _log_two_cosh(beta.unsqueeze(-1) * fields.double()).sum(-1)
-        return (1.0 - beta) * base_energy + beta * energy - summed
+        return (1.0 - beta) * base_energy + functional.free_energy(energy, fields.double(), beta)
 
     def sweep(
         self,
@@ -279,8 +332,11 @@ class _TemperedPath:
         """One block-Gibbs sweep at inverse temperatures ``beta``, in place.
 
         The summed-out hidden units are drawn first, all at once and exactly, given the retained
-        spins; the blocks of retained spins are then updated in turn. Read as a transition of
-        the retained spins alone, the sweep leaves their distribution at ``beta`` invariant
+        spins: their fields are those that the free energies were computed from, so the draw
+        costs no second matrix product. Given the hidden units, the retained spins are an Ising
+        model of their own, and :func:`~dwave.plugins.torch.functional.block_gibbs_sweep_`, the
+        one sweep of the package, updates their blocks in turn. Read as a transition of the
+        retained spins alone, the sweep leaves their distribution at ``beta`` invariant
         whatever the hidden units held before, which is what exchanging and weighing chains by
         the free energies of their retained spins requires.
 
@@ -295,18 +351,24 @@ class _TemperedPath:
         Returns:
             torch.Tensor: The hidden units drawn, of shape ``(..., H)``.
         """
-        hidden = _draw(-2.0 * beta * fields, generator)
-        fixed = self.linear_retained + hidden @ self.to_summed.mT
-        tilt = (1.0 - beta) * self.base
-        for group in self.groups:
-            field = fixed[..., group]
-            if self.lateral is not None:
-                field = field + v @ self.lateral[:, group]
-            v[..., group] = _draw(-2.0 * (beta * field + tilt[..., group]), generator)
+        hidden = functional.draw_spins(fields, beta, generator=generator)
+        # Given the hidden units, the retained spins are an Ising model of their own: its linear
+        # biases are the fields that the hidden units and the model's biases put on them, its
+        # couplings those among the retained spins. On the path it has the tilt of the base model
+        conditional = functional.effective_field(hidden, self.linear_retained, self.to_summed.mT)
+        functional.block_gibbs_sweep_(
+            v,
+            self.groups,
+            conditional,
+            self.lateral,
+            beta,
+            tilt=(1.0 - beta) * self.base,
+            generator=generator,
+        )
         return hidden
 
 
-class ParallelTemperingSampler(BlockSampler):
+class ParallelTemperingSampler(TorchSampler):
     r"""A parallel-tempering (replica-exchange) sampler for Boltzmann machines.
 
     The sampler keeps one *replica* of ``num_chains`` persistent Markov chains at every inverse
@@ -327,29 +389,43 @@ class ParallelTemperingSampler(BlockSampler):
     carry its fresh states up the ladder, which is how the chains of the model cross between
     modes that block-Gibbs sampling at :math:`\beta = 1` alone would not leave.
 
-    The sampler is used like a :class:`~dwave.plugins.torch.samplers.BlockSampler`: every call
-    of :meth:`sample` reads the current biases of the model, so the chains follow a model that
-    is being trained and serve as its negative phase, and the chains of all replicas are the
-    buffer :attr:`state`, saved in :meth:`~torch.nn.Module.state_dict`.
+    The sampler replaces a :class:`~dwave.plugins.torch.samplers.BlockSampler` wherever the
+    model's own distribution is sampled, and ``sample(sweeps=n)`` is the same call for both: it
+    advances the persistent chains by ``n`` sweeps, one when ``sweeps`` is left out, and
+    returns the chains of the model. Every call of :meth:`sample` reads the current biases of
+    the model, so the chains follow a model that is being trained and serve as its negative
+    phase, and :attr:`state` holds the chains of the model, one row per chain, as it does in a
+    block sampler. The chains of all replicas are the buffer :attr:`replicas`, saved in
+    :meth:`~torch.nn.Module.state_dict`.
+
+    Tempering runs on the biases that the bound model holds and on nothing else: it cannot hold
+    observed spins fixed, and it has no ladder for biases handed to a call. :meth:`sample` with
+    partially observed spins, :meth:`complete` and :meth:`sample_biases` therefore raise
+    :class:`NotImplementedError`. Block-Gibbs chains serve these calls, and the sampler owns a
+    block sampler for them: :attr:`block_sampler` is a
+    :class:`~dwave.plugins.torch.samplers.BlockSampler` on the same model at inverse
+    temperature 1, with the same colouring and random number generator, as in
+    ``sampler.block_sampler.sample(spins, sweeps=5)``.
+    Its chains are the chains of the model, :attr:`state`: a call of :meth:`sample` starts the
+    replica of the model from them and leaves its new states in them.
 
     The sampler is correct in the limit of many sweeps only, and how many a model needs is not
     known in advance. :attr:`swap_rates` and :attr:`round_trips` can expose a ladder that does
     not work: a pair of replicas that hardly ever exchanges cuts the ladder in two, and without
-    round trips the replica of the model is not fed from the base model. Good values of both
-    rule out a broken ladder and nothing more: no diagnostic proves that a run was long enough.
-    Agreement of the samples of chains started from different ``initial_states`` is evidence
-    that the chains have forgotten their start, not proof.
-
-    Conditional sampling (:meth:`sample` with partially observed spins, and ``complete``) and
-    :meth:`sample_biases` are the block-Gibbs updates of
-    :class:`~dwave.plugins.torch.samplers.BlockSampler` at unit inverse temperature, ``sweeps``
-    of them per call; they do not involve the replicas. The number of sweeps is an argument of
-    every call, for the replicas as well: a burn-in and the thinning between samples differ from
-    call to call, so the sampler takes no ``schedule``, and the attribute it inherits is not
-    read.
+    round trips the replica of the model is not fed from the base model. Both accumulate since
+    the last :meth:`reset_statistics`, so reset them before the sweeps that a reading is about.
+    Good values of both rule out a broken ladder and nothing more: no diagnostic proves that a
+    run was long enough. The check that does not rest on the ladder is the two-start check: run
+    two groups of chains from starts that are far apart and use no data, such as all spins
+    ``+1`` and all spins ``-1`` through ``initial_states``, and compare a statistic between the
+    groups. Agreement is evidence that the chains have forgotten their start, not proof;
+    disagreement shows that they have not.
 
     Args:
-        model (GraphRestrictedBoltzmannMachine): The model to sample from.
+        model (GraphIndex): The model to sample from: a
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`, or any graph
+            module that holds ``linear`` and ``quadratic`` biases of its own, which is tempered
+            as a model without hidden units.
         betas (Iterable[float], optional): Increasing, non-negative inverse temperatures, one of
             which is 1. The first should be 0: only there do chains decorrelate in one sweep,
             and a ladder that starts above 0 has no source of fresh states. Without a base
@@ -358,24 +434,33 @@ class ParallelTemperingSampler(BlockSampler):
             Defaults to ``None``, :func:`tempering_ladder`.
         base (torch.Tensor, optional): Linear biases of the independent base model, of shape
             ``(n_visible,)``, one per visible unit in the order of the model's ``visible_idx``.
-            ``-torch.atanh(m.clamp(-0.98, 0.98))`` is the base model whose spins have the means
-            ``m``, e.g. those of the data, which puts the easy end of the path closer to the
-            model than the uniform distribution. Defaults to ``None``, the uniform distribution.
+            Defaults to ``None``, the uniform distribution, which assumes nothing and is the
+            choice to start from. ``-torch.atanh(m.clamp(-0.98, 0.98))`` is the base model whose
+            spins have the means ``m``. A base built from the means of data starts the ladder
+            where the data are, and it hides what the data lack: if the model puts mass on a
+            mode that the data do not show, the replica at inverse temperature 0 hardly ever
+            draws a state of that mode, and the chains of the model report the data's mode
+            alone, with *higher* swap rates and more round trips than under the uniform base.
+            The two-start check above tells the two cases apart.
         colouring (Callable[[Hashable], Hashable], optional): A function mapping every node of
             ``model`` to its colour; adjacent nodes must have different colours. If ``None``, a
             greedy colouring is computed. Defaults to ``None``.
         num_chains (int): Number of Markov chains of every replica. Chains are independent of
             each other; successive samples of one chain are not. Defaults to 1.
-        initial_states (torch.Tensor, optional): A tensor of ``±1`` values of shape
-            ``(num_chains, model.n_nodes)`` from which the chains of every replica start. If
-            ``None``, the visible units start from the base model and the hidden units at
+        initial_states (torch.Tensor, optional): A floating-point tensor of ``±1`` values of
+            shape ``(num_chains, model.n_nodes)`` from which the chains of every replica start.
+            If ``None``, the visible units start from the base model and the hidden units at
             random. Defaults to ``None``.
-        seed (int, optional): Seed of the sampler's private random number generator, as in
-            :class:`~dwave.plugins.torch.samplers.BlockSampler`. Defaults to ``None``.
+        seed (int, optional): Seed of the random number generator of the block sampler, which
+            draws for the replicas as well (see
+            :meth:`BlockSampler.generator
+            <dwave.plugins.torch.samplers.BlockSampler.generator>`). Defaults to ``None``.
 
     Raises:
-        TypeError: If ``model`` is not a
-            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`.
+        TypeError: If ``model`` is not a graph module that holds biases of its own, declares
+            hidden units without being a
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`, or
+            ``initial_states`` is not a tensor.
         ValueError: If ``betas`` are not at least two increasing, finite, non-negative values
             including 1, ``base`` does not hold one finite bias per visible unit, ``betas``
             exceed 1 while a ``base`` is given (beyond the model, the path with a base model is
@@ -383,17 +468,21 @@ class ParallelTemperingSampler(BlockSampler):
             :class:`~dwave.plugins.torch.samplers.BlockSampler` raises.
 
     Attributes:
-        state (torch.Tensor): Buffer holding the current states of the chains of every replica,
-            of shape ``(len(betas), num_chains, n_nodes)``, in the order of ``betas``.
+        block_sampler (BlockSampler): The block sampler that the tempering sampler owns: it
+            holds the model, the colouring, the random number generator and the chains of the
+            model, and serves the calls that tempering cannot.
+        replicas (torch.Tensor): Buffer holding the current states of the chains of every
+            replica, of shape ``(len(betas), num_chains, n_nodes)``, in the order of ``betas``.
         betas (tuple[float, ...]): The inverse temperatures of the replicas.
         base (torch.Tensor | None): The linear biases of the base model, a buffer, or ``None``.
     """
 
     base: torch.Tensor | None
+    replicas: torch.Tensor
 
     def __init__(
         self,
-        model: GraphRestrictedBoltzmannMachine,
+        model: GraphIndex,
         betas: Iterable[float] | None = None,
         base: torch.Tensor | None = None,
         colouring: Callable[[Hashable], Hashable] | None = None,
@@ -401,10 +490,18 @@ class ParallelTemperingSampler(BlockSampler):
         initial_states: torch.Tensor | None = None,
         seed: int | None = None,
     ) -> None:
-        super().__init__(
-            _require_model(model),
+        # The initializer of the base class would register the model a second time: the block
+        # sampler holds it, and the property `model` reads it there, so that `state_dict` lists
+        # the biases once
+        torch.nn.Module.__init__(self)
+        linear, _ = _own_biases(model)
+        # The block sampler serves the calls that tempering cannot, on the model itself: at
+        # inverse temperature 1, whatever the ladder holds
+        self.block_sampler = BlockSampler(
+            model,
             colouring=colouring,
             num_chains=num_chains,
+            beta=1.0,
             initial_states=initial_states,
             seed=seed,
         )
@@ -418,15 +515,15 @@ class ParallelTemperingSampler(BlockSampler):
                 "the path with a base model is not the model at another scale."
             )
         self._target = self.betas.index(1.0)
-        device = model.linear.device
+        device = linear.device
         retained, summed, groups, self._lateral, base_retained = _path_layout(
-            model, self.partition, base
+            model, self.block_sampler.partition, base, linear
         )
         # The buffers below are derived from the constructor arguments: they move with the
         # sampler and are not saved
         self.register_buffer(
             "base",
-            None if base is None else torch.as_tensor(base).detach().to(model.linear, copy=True),
+            None if base is None else torch.as_tensor(base).detach().to(linear, copy=True),
             persistent=False,
         )
         self.register_buffer("_retained", retained, persistent=False)
@@ -437,30 +534,57 @@ class ParallelTemperingSampler(BlockSampler):
         )
         self._group_ptr = (0, *torch.tensor([g.numel() for g in groups]).cumsum(0).tolist())
 
-        # Every replica starts from the same chains: the given ones, or visible units drawn from
-        # the base model beside hidden units drawn at random
-        state = self.state
+        # Every replica starts from the chains of the model: the given ones, or visible units
+        # drawn from the base model beside hidden units drawn at random
+        state = self.block_sampler.state
         if initial_states is None and base is not None:
-            logits = -2.0 * base_retained.expand(num_chains, -1)
-            state[:, retained] = _draw(logits, self._rng(state.device))
-        self.state = state.unsqueeze(0).repeat(len(self.betas), 1, 1)
+            fields = base_retained.expand(state.shape[0], -1)
+            generator = self.block_sampler.generator(state.device)
+            state[:, retained] = functional.draw_spins(fields, generator=generator)
+        self.register_buffer("replicas", state.unsqueeze(0).repeat(len(self.betas), 1, 1))
 
         self._sweeps = 0
         zeros = torch.zeros(len(self.betas) - 1, dtype=torch.float64, device=device)
         self.register_buffer("_accepted", zeros, persistent=False)
         self.register_buffer("_proposed", zeros.clone(), persistent=False)
-        shape = (len(self.betas), num_chains)
+        shape = (len(self.betas), state.shape[0])
         long_zeros = torch.zeros(shape, dtype=torch.long, device=device)
         self.register_buffer("_label", long_zeros, persistent=False)
         self.register_buffer("_last_end", long_zeros.clone(), persistent=False)
         self.register_buffer("_half_trips", long_zeros.clone(), persistent=False)
         self.reset_statistics()
 
+    # ------------------------------------------------------------------ what the sampler holds ---
+
+    @property
+    def model(self) -> GraphIndex:
+        """The model whose distribution the sampler draws from. It is a submodule of
+        :attr:`block_sampler` and of nothing else, so a checkpoint lists its biases once."""
+        return self.block_sampler.model
+
+    @property
+    def state(self) -> torch.Tensor:
+        """The chains of the model, of shape ``(num_chains, n_nodes)``: the buffer ``state`` of
+        :attr:`block_sampler`. :meth:`sample` starts the replica at inverse temperature 1 from
+        it and writes that replica's new states into it."""
+        return self.block_sampler.state
+
+    @property
+    def num_chains(self) -> int:
+        """Number of Markov chains of every replica."""
+        return self.block_sampler.num_chains
+
     # ------------------------------------------------------------------ diagnostics --------------
 
     def reset_statistics(self) -> None:
-        """Start :attr:`swap_rates` and :attr:`round_trips` anew, for example after a burn-in
-        or a change of the model."""
+        """Start :attr:`swap_rates`, :attr:`round_trips` and :attr:`round_trips_per_chain` anew.
+
+        The three accumulate over every sweep since the last reset, so a reading mixes all the
+        sweeps since then: reset after a burn-in, after a change of the model, and before the
+        sweeps that a reading is to describe. A round trip takes many sweeps, and the journeys
+        under way at a reset are not counted, so a short window completes fewer round trips per
+        sweep than a long one: compare round trips over windows of equal length. Swap rates do
+        not depend on the length of the window."""
         self._accepted.zero_()
         self._proposed.zero_()
         # Which state sits at each inverse temperature: states keep their label when replicas
@@ -482,24 +606,54 @@ class ParallelTemperingSampler(BlockSampler):
         return torch.where(self._proposed > 0, self._accepted / self._proposed.clamp(min=1), never)
 
     @property
+    def round_trips_per_chain(self) -> torch.Tensor:
+        """Number of round trips completed in every chain since the last
+        :meth:`reset_statistics`, an integer tensor of shape ``(num_chains,)``.
+
+        A round trip is the journey of a state between the lowest inverse temperature and the
+        model's, there and back: a state has made one each time it has reached either of the
+        two ends, then the other, then the first again. The count of a chain is the total over
+        the ``len(betas)`` states that its replicas pass among themselves; divided by
+        ``len(betas)`` it is the number of round trips per state. Chains whose counts are far
+        apart did not see the ladder alike, and a chain at zero was never fed from the base
+        model.
+
+        When the model's inverse temperature is the lowest of the ladder, the two ends are one
+        replica and there is no journey to make: every count is then 0 however long the run.
+        """
+        return (self._half_trips // 2).sum(0)
+
+    @property
     def round_trips(self) -> float:
-        """Number of round trips completed since the last :meth:`reset_statistics`: journeys
-        of a state between the lowest inverse temperature and the model's, there and back. The
-        count is the total over the ``len(betas)`` states that the replicas of one chain pass
-        among themselves, averaged over the chains; divided by ``len(betas)`` it is the number
-        of round trips per state. Near zero, states hardly ever cross the ladder, the replica
-        of the model is rarely fed from the base model, and its samples are little better than
-        those of block-Gibbs sampling at unit inverse temperature."""
-        return float((self._half_trips // 2).sum(0).double().mean())
+        """Number of round trips completed since the last :meth:`reset_statistics`, averaged
+        over the chains: the mean of :attr:`round_trips_per_chain`, which defines the count.
+        Near zero, states hardly ever cross the ladder, the replica of the model is rarely fed
+        from the base model, and its samples are little better than those of block-Gibbs
+        sampling at unit inverse temperature. A ladder whose lowest inverse temperature is the
+        model's own gives 0: no hotter replica feeds the model's with states."""
+        return float(self.round_trips_per_chain.double().mean())
 
     # ------------------------------------------------------------------ sampling -----------------
 
     def _path(self) -> _TemperedPath:
-        """The path at the current biases of the model."""
+        """The path at the current biases of the model.
+
+        Raises:
+            ValueError: If a bias of the model is not finite.
+            RuntimeError: If the replicas and the biases differ in dtype or device.
+        """
+        linear, quadratic = _own_biases(self.model)
+        self.validate_chains(self.replicas, linear)
         ptr = self._group_ptr
         groups = [self._group_idx[start:stop] for start, stop in zip(ptr[:-1], ptr[1:])]
         return _TemperedPath(
-            self.model, self._retained, self._summed, groups, self._lateral, self._base_retained
+            linear,
+            self.model.quadratic_matrix(quadratic),
+            self._retained,
+            self._summed,
+            groups,
+            self._lateral,
+            self._base_retained,
         )
 
     def _exchange(
@@ -524,7 +678,7 @@ class ParallelTemperingSampler(BlockSampler):
             log_accept = own[low] + own[low + 1] - moved[low] - moved[low + 1]
             uniform = torch.rand(
                 log_accept.shape,
-                generator=self._rng(v.device),
+                generator=self.block_sampler.generator(v.device),
                 dtype=log_accept.dtype,
                 device=v.device,
             )
@@ -537,6 +691,8 @@ class ParallelTemperingSampler(BlockSampler):
                 tensor[low + 1] = torch.where(mask, lower, upper)
             self._accepted[low] += swap.double().mean(-1)
             self._proposed[low] += 1.0
+        if self._target == 0:  # the model's replica is the lowest: there is no journey to count
+            return
         chains = torch.arange(v.shape[1], device=v.device)
         for end, rung in ((1, 0), (2, self._target)):  # a label that reaches the other end
             arrived = self._label[rung]
@@ -545,94 +701,100 @@ class ParallelTemperingSampler(BlockSampler):
             self._last_end[arrived, chains] = end
 
     @torch.no_grad()
-    def sample(
-        self, x: torch.Tensor | None = None, num_samples: int | None = None, sweeps: int = 1
-    ) -> torch.Tensor:
+    def sample(self, spins: torch.Tensor | None = None, *, sweeps: int = 1) -> torch.Tensor:
         """Advance the replicas and return the chains of the model.
 
-        Without ``x``, every replica performs ``sweeps`` sweeps, each an exchange of states
-        between neighbouring replicas followed by a block-Gibbs update at the replica's own
-        inverse temperature under the current biases of the model, and the chains of the replica
-        at unit inverse temperature are returned. Successive calls continue the same chains:
+        Every replica performs ``sweeps`` sweeps, each an exchange of states between
+        neighbouring replicas followed by a block-Gibbs update at the replica's own inverse
+        temperature under the current biases of the model, and the chains of the replica at unit
+        inverse temperature are returned. Successive calls continue the same chains:
         ``sampler.sample(sweeps=1000)`` burns them in, and
-        ``torch.cat([sampler.sample(sweeps=50) for _ in range(20)])`` then collects twenty
-        samples of every chain, fifty sweeps apart. With ``x``, the ``torch.nan`` entries of
-        ``x`` are sampled conditioned on its ``±1`` entries by ``sweeps`` block-Gibbs sweeps at
-        unit inverse temperature from random spins, as in
-        :meth:`BlockSampler.sample <dwave.plugins.torch.samplers.BlockSampler.sample>`; the
-        replicas are not involved. One sweep is exact when the unobserved spins of a row are
-        not adjacent; adjacent ones need more.
+        ``torch.stack([sampler.sample(sweeps=50) for _ in range(20)])`` then collects twenty
+        samples of every chain, fifty sweeps apart, with shape ``(20, num_chains, n_nodes)``.
+        Keep the chain dimension. The chains are independent of each other and the successive
+        samples of one chain are not, so the standard error of an average comes from the spread
+        of the chains' own averages, not from all rows pooled.
 
         Args:
-            x (torch.Tensor, optional): Partially observed spins of shape ``(..., n_nodes)`` with
-                ``torch.nan`` marking the spins to sample. Defaults to ``None``.
-            num_samples (int, optional): Number of conditional samples per row of ``x``.
-                Defaults to ``None``, one sample per row. It belongs to conditional sampling:
-                without ``x`` the number of samples is the number of chains.
-            sweeps (int): Number of sweeps: of the replicas, or of the conditional sampling of
-                ``x``. Defaults to 1.
+            spins (torch.Tensor, optional): Not supported: tempering cannot hold observed spins
+                fixed. Defaults to ``None``; partially observed spins are sampled by
+                :attr:`block_sampler`, as in ``sampler.block_sampler.sample(spins, sweeps=5)``.
+            sweeps (int): Number of sweeps of the replicas. Defaults to 1.
 
         Raises:
-            ValueError: If ``sweeps`` is not positive, or ``num_samples`` is given without ``x``
-                or is not positive.
+            NotImplementedError: If ``spins`` is given.
+            ValueError: If ``sweeps`` is not a positive integer, or a bias of the model is not
+                finite.
+            RuntimeError: If the replicas and the biases of the model differ in dtype or device,
+                because the model was cast or moved after the sampler was built. Cast or move
+                the sampler instead, which converts both.
 
         Returns:
-            torch.Tensor: Spins of shape ``(num_chains, n_nodes)`` if ``x`` is ``None``,
-            otherwise of shape ``(..., num_samples, n_nodes)``.
+            torch.Tensor: Spins of shape ``(num_chains, n_nodes)``.
         """
-        if sweeps < 1:
-            raise ValueError("`sweeps` should be a positive integer.")
-        if x is not None:
-            return self._sample_conditional(
-                x, 1 if num_samples is None else num_samples, (1.0,) * sweeps
+        if spins is not None:
+            raise NotImplementedError(
+                "Tempering runs on the bound model's own biases and cannot hold observed spins "
+                "fixed. Sample the unknown spins with block-Gibbs chains: "
+                "`sampler.block_sampler.sample(spins, sweeps=...)`, the block sampler that this "
+                "sampler owns, or a BlockSampler of your own."
             )
-        self._refuse_num_samples(num_samples)
+        sweeps = _positive_int(sweeps, "sweeps")
         path = self._path()
-        generator = self._rng(self.state.device)
-        betas = torch.tensor(self.betas, dtype=torch.float64, device=self.state.device)
-        beta = betas.to(self.state.dtype).view(-1, 1, 1)
-        v = self.state[..., self._retained]
+        replicas, chains = self.replicas, self.block_sampler.state
+        generator = self.block_sampler.generator(replicas.device)
+        betas = torch.tensor(self.betas, dtype=torch.float64, device=replicas.device)
+        beta = betas.to(replicas.dtype).view(-1, 1, 1)
+        replicas[self._target] = chains  # the chains of the model are the block sampler's
+        v = replicas[..., self._retained]
         for _ in range(sweeps):
             terms = path.terms(v)
             self._exchange(path, v, terms, betas)
             hidden = path.sweep(v, beta, terms[2], generator)
             self._sweeps += 1
-        self.state[..., self._retained] = v
-        self.state[..., self._summed] = hidden
-        return self.state[self._target].clone()
+        replicas[..., self._retained] = v
+        replicas[..., self._summed] = hidden
+        chains.copy_(replicas[self._target])
+        return chains.clone()
 
-    @torch.no_grad()
     def sample_biases(
-        self, linear: torch.Tensor, quadratic: torch.Tensor, num_samples: int = 1, sweeps: int = 1
+        self, linear: torch.Tensor, quadratic: torch.Tensor, **kwargs
     ) -> torch.Tensor:
-        """Performs block-Gibbs updates on a batch of Ising models given by their biases, as
-        :meth:`BlockSampler.sample_biases
-        <dwave.plugins.torch.samplers.BlockSampler.sample_biases>` does, with ``sweeps`` sweeps
-        at unit inverse temperature from random spins. The replicas are not involved.
-
-        Args:
-            linear (torch.Tensor): Linear biases of shape ``(*batch, n_nodes)``, one model per
-                batch element; ``(n_nodes,)`` for a single model.
-            quadratic (torch.Tensor): Quadratic biases of the edges of shape
-                ``(*batch, n_edges)``, in the order of the graph's edges.
-            num_samples (int): Number of chains, i.e. samples, per model. Defaults to 1.
-            sweeps (int): Number of sweeps. Defaults to 1.
+        """Not supported: tempering has no ladder for biases handed to a call.
 
         Raises:
-            ValueError: If the biases have inconsistent shapes, or ``num_samples`` or ``sweeps``
-                is not positive.
-
-        Returns:
-            torch.Tensor: Spins of shape ``(*batch, num_samples, n_nodes)``.
+            NotImplementedError: Always. :attr:`block_sampler` samples explicit biases on the
+                graph, as in ``sampler.block_sampler.sample_biases(linear, quadratic,
+                sweeps=30)``.
         """
-        if sweeps < 1:
-            raise ValueError("`sweeps` should be a positive integer.")
-        return self._sample_biases(linear, quadratic, num_samples, (1.0,) * sweeps)
+        raise NotImplementedError(
+            "Tempering runs on the bound model's own biases, not on biases handed to a call. "
+            "Sample explicit biases with block-Gibbs chains: "
+            "`sampler.block_sampler.sample_biases(linear, quadratic, sweeps=...)`, the block "
+            "sampler that this sampler owns, or a BlockSampler of your own."
+        )
+
+    def complete(self, spins: torch.Tensor, **kwargs) -> torch.Tensor:
+        """Not supported: tempering cannot hold the observed spins fixed.
+
+        Raises:
+            NotImplementedError: Always. :attr:`block_sampler` completes observations, as in
+                ``sampler.block_sampler.complete(spins, sweeps=5)``.
+        """
+        raise NotImplementedError(
+            "Tempering runs on the bound model's own biases and cannot hold observed spins "
+            "fixed. Complete observations with block-Gibbs chains: "
+            "`sampler.block_sampler.complete(spins, sweeps=...)`, the block sampler that this "
+            "sampler owns, or a BlockSampler of your own."
+        )
 
 
 @dataclass(frozen=True)
 class PartitionEstimate:
     r"""The estimate of :func:`annealed_importance_sampling`.
+
+    Every chain :math:`c` carries an importance weight :math:`w_c`, an unbiased estimate of the
+    partition function :math:`Z`; the estimate is the logarithm of their mean.
 
     Attributes:
         log_partition (torch.Tensor): The estimate of :math:`\log Z`, the logarithm of the
@@ -640,25 +802,65 @@ class PartitionEstimate:
             the mean of the weights. The mean of the weights is unbiased for :math:`Z`, so its
             logarithm errs towards too *small* a :math:`\log Z`, the more so the more the
             weights are spread, and a log likelihood computed with it towards too high a value.
-            To first order in the reciprocal of the number of chains :math:`n`, the estimate
-            has the standard error :math:`s = \sigma / (\mu \sqrt{n})`, where :math:`\mu` and
-            :math:`\sigma` are the mean and the standard deviation of the weights, and the
-            bias :math:`-s^2 / 2`. While the weights are close together, the bias is therefore
-            far smaller than the spread of the estimate; when a few weights dominate, the
-            expansion does not apply.
+            To first order in the reciprocal of the number of chains, its standard error is
+            :attr:`standard_error` :math:`s` and its bias :math:`-s^2 / 2`. With few inverse
+            temperatures the weights are far apart, the expansion does not hold, and the
+            estimate falls short by far more than that.
         log_weights (torch.Tensor): The logarithms of the importance weights of the chains, of
             shape ``(num_chains,)``, each the logarithm of an unbiased estimate of :math:`Z`.
-            Their spread is the diagnostic of the estimate: when a few weights carry the mean,
-            the estimate rests on a few chains, and more inverse temperatures are needed.
+        betas (torch.Tensor): The inverse temperatures that the chains visited, of shape
+            ``(K + 1,)`` in ``torch.float64``, from 0 to 1.
+        log_weight_increments (torch.Tensor): What every step between two successive inverse
+            temperatures added to the logarithm of every weight, of shape ``(K, num_chains)``:
+            row :math:`k` holds :math:`F_{\beta_k}(v) - F_{\beta_{k+1}}(v)` of the state
+            :math:`v` of each chain at that step. Their sum over the steps plus the logarithm of
+            the base model's partition function is ``log_weights``. The spread of a row over
+            the chains shows where along the path the weights come apart: put more inverse
+            temperatures there.
     """
 
     log_partition: torch.Tensor
     log_weights: torch.Tensor
+    betas: torch.Tensor
+    log_weight_increments: torch.Tensor
+
+    @property
+    def standard_error(self) -> torch.Tensor:
+        r"""The standard error of :attr:`log_partition` to first order,
+        :math:`s = \sigma / (\mu \sqrt{n})`, where :math:`\mu` and :math:`\sigma` are the mean
+        and the standard deviation of the :math:`n` weights; a 0-d tensor, ``nan`` for a single
+        chain.
+
+        It is the standard error of the mean weight relative to that mean, which the logarithm
+        turns into an absolute error. The expansion holds while the weights are close together.
+        When a few weights dominate, :math:`\sigma` is itself estimated from those few and the
+        standard error comes out too small: read :attr:`effective_sample_size` beside it. No
+        standard error computed from the weights covers mass that no chain reached.
+        """
+        num_chains = self.log_weights.numel()
+        if num_chains < 2:
+            return torch.full_like(self.log_partition, math.nan)
+        # The weights relative to their mean, which is exp(log_partition)
+        relative = torch.exp(self.log_weights - self.log_partition)
+        return relative.std() / math.sqrt(num_chains)
+
+    @property
+    def effective_sample_size(self) -> torch.Tensor:
+        r"""The effective number of chains, :math:`(\sum_c w_c)^2 / \sum_c w_c^2`, a 0-d tensor
+        between 1 and the number of chains.
+
+        Equal weights give the number of chains; one weight that carries the mean gives 1. The
+        estimate rests on about this many chains, so a value of a few says that
+        :attr:`standard_error` cannot be trusted and that more inverse temperatures are needed.
+        """
+        log_sum = torch.logsumexp(self.log_weights, 0)
+        log_sum_of_squares = torch.logsumexp(2.0 * self.log_weights, 0)
+        return torch.exp(2.0 * log_sum - log_sum_of_squares)
 
 
 @torch.no_grad()
 def annealed_importance_sampling(
-    model: GraphRestrictedBoltzmannMachine,
+    model: GraphIndex,
     betas: Iterable[float] | None = None,
     base: torch.Tensor | None = None,
     colouring: Callable[[Hashable], Hashable] | None = None,
@@ -685,19 +887,35 @@ def annealed_importance_sampling(
     of Deep Belief Networks*, ICML 2008.
 
     The estimate itself is available for every model. With it, the log likelihood of
-    observations ``x`` is ``-model.free_energy(x) - estimate.log_partition`` under a fully
+    observations ``data`` is ``-model.free_energy(data) - estimate.log_partition`` under a fully
     visible model and under a model whose hidden units are not adjacent, the models for which
     :meth:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine.free_energy` sums the
     hidden units out.
 
+    The expectation is exact; a single run is not. Chains that start in one mode of the model
+    and are swept through too few inverse temperatures to leave it weigh that mode alone, and
+    the estimate is then the logarithm of that mode's share of :math:`Z`, with weights that
+    agree with each other. Read :attr:`~PartitionEstimate.standard_error` and
+    :attr:`~PartitionEstimate.effective_sample_size` of the estimate, and repeat the run with
+    more inverse temperatures until the estimates agree within their standard errors.
+
     Args:
-        model (GraphRestrictedBoltzmannMachine): The model.
+        model (GraphIndex): The model: a
+            :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`, or any graph
+            module that holds ``linear`` and ``quadratic`` biases of its own, which is treated
+            as a model without hidden units.
         betas (Iterable[float], optional): Increasing inverse temperatures from 0 to 1. Defaults
             to ``None``, 1000 evenly spaced ones.
         base (torch.Tensor, optional): Linear biases of the independent base model, of shape
-            ``(n_visible,)``; see :class:`ParallelTemperingSampler`. A base model at the means of
-            the data lowers the variance of the weights. Defaults to ``None``, the uniform
-            distribution.
+            ``(n_visible,)``; see :class:`ParallelTemperingSampler`. Defaults to ``None``, the
+            uniform distribution, which is the choice to start from. A base model at the means
+            of data starts every chain where the data are. If the model has mass that the data
+            lack, such as a second mode, a run in which no chain reaches it gives the estimate
+            of the data's mode alone: too small, with weights that are *less* spread than under
+            the uniform base, so the standard error is smaller while the estimate is further
+            off. A run in which a few chains reach it rests on those few: its
+            :attr:`~PartitionEstimate.effective_sample_size` falls to a handful. Compare with
+            the estimate under the uniform base before you rely on one.
         colouring (Callable[[Hashable], Hashable], optional): A function mapping every node of
             ``model`` to its colour; adjacent nodes must have different colours. If ``None``, a
             greedy colouring is computed. Defaults to ``None``.
@@ -706,39 +924,50 @@ def annealed_importance_sampling(
             the global PyTorch generator is used. Defaults to ``None``.
 
     Raises:
-        TypeError: If ``model`` is not a
+        TypeError: If ``model`` is not a graph module that holds biases of its own, or declares
+            hidden units without being a
             :class:`~dwave.plugins.torch.models.GraphRestrictedBoltzmannMachine`.
-        ValueError: If ``betas`` are not increasing from 0 to 1, ``num_chains`` is not positive,
-            ``base`` does not hold one finite bias per visible unit, or ``colouring`` is not a
-            proper colouring.
+        ValueError: If ``betas`` are not increasing from 0 to 1, ``num_chains`` is not a positive
+            integer, ``base`` does not hold one finite bias per visible unit, a bias of the
+            model is not finite, or ``colouring`` is not a proper colouring.
 
     Returns:
-        PartitionEstimate: The estimate of the logarithm of the partition function and the
-        logarithms of the weights it is the mean of.
+        PartitionEstimate: The estimate of the logarithm of the partition function, the
+        logarithms of the weights it is the mean of, what every inverse temperature added to
+        them, and the standard error of the estimate.
     """
-    if num_chains < 1:
-        raise ValueError("Number of chains should be a positive integer.")
+    num_chains = _positive_int(num_chains, "num_chains")
     betas = torch.linspace(0.0, 1.0, 1000, dtype=torch.float64) if betas is None else betas
     betas = _validate_betas(betas, 0.0, 1.0)
-    # A block sampler holds the colouring and the random number generator
-    sampler = BlockSampler(_require_model(model), colouring=colouring, seed=seed)
-    device, dtype = model.linear.device, model.linear.dtype
-    generator = sampler._rng(device)
+    linear, quadratic = _own_biases(model)
+    # A block sampler holds the colouring and the random number generator of the chains
+    sampler = BlockSampler(model, colouring=colouring, seed=seed)
+    device, dtype = linear.device, linear.dtype
+    generator = sampler.generator(device)
     retained, summed, groups, lateral, base_retained = _path_layout(
-        model, sampler.partition, base
+        model, sampler.partition, base, linear
     )
-    path = _TemperedPath(model, retained, summed, groups, lateral, base_retained)
+    matrix = model.quadratic_matrix(quadratic)
+    path = _TemperedPath(linear, matrix, retained, summed, groups, lateral, base_retained)
     betas = betas.to(device)
 
-    v = _draw(-2.0 * base_retained.expand(num_chains, -1), generator)
-    log_weights = torch.zeros(num_chains, dtype=torch.float64, device=device)
-    terms = path.terms(v)
+    v = functional.draw_spins(base_retained.expand(num_chains, -1), generator=generator)
     last = betas.numel() - 1
+    log_weights = torch.zeros(num_chains, dtype=torch.float64, device=device)
+    increments = torch.empty(last, num_chains, dtype=torch.float64, device=device)
+    terms = path.terms(v)
     for k in range(1, last + 1):
-        log_weights += path.free_energy(terms, betas[k - 1]) - path.free_energy(terms, betas[k])
+        increment = path.free_energy(terms, betas[k - 1]) - path.free_energy(terms, betas[k])
+        increments[k - 1] = increment
+        log_weights += increment
         if k < last:  # the chains are not read after the last weight
             path.sweep(v, betas[k].to(dtype), terms[2], generator)
             terms = path.terms(v)
     log_weights += path.log_base_partition
     log_partition = torch.logsumexp(log_weights, 0) - math.log(num_chains)
-    return PartitionEstimate(log_partition=log_partition, log_weights=log_weights)
+    return PartitionEstimate(
+        log_partition=log_partition,
+        log_weights=log_weights,
+        betas=betas,
+        log_weight_increments=increments,
+    )

@@ -22,11 +22,29 @@ from tests.helper_functions import randspins
 
 class TestMaximumMeanDiscrepancyLoss(unittest.TestCase):
     def test_module_is_the_functional(self):
-        x, y = randspins(8, 5, seed=1).double(), torch.tanh(randspins(8, 5, seed=2).double() * 0.7)
-        torch.testing.assert_close(MMDLoss()(x, y), mmd_loss(x, y))
+        spins = randspins(8, 5, seed=1).double()
+        reference = torch.tanh(randspins(8, 5, seed=2).double() * 0.7)
+        torch.testing.assert_close(MMDLoss()(spins, reference), mmd_loss(spins, reference))
         alpha = torch.tensor([0.1, 0.2, 0.3, 0.0, 0.4], dtype=torch.float64)
-        torch.testing.assert_close(MMDLoss(alpha, block_size=4)(x, y), mmd_loss(x, y, alpha, 4))
-        self.assertEqual((6,), tuple(MMDLoss()(x, y).shape))
+        torch.testing.assert_close(
+            MMDLoss(alpha, block_size=4)(spins, reference),
+            mmd_loss(spins, reference, alpha=alpha, block_size=4),
+        )
+        self.assertEqual((6,), tuple(MMDLoss()(spins, reference).shape))
+        with self.subTest("The arguments carry the names of the functional"):
+            torch.testing.assert_close(
+                MMDLoss()(spins=spins, reference=reference), mmd_loss(spins, reference)
+            )
+
+    def test_module_checks_its_arguments_like_the_functional(self):
+        spins, reference = randspins(8, 5, seed=1), randspins(8, 5, seed=2)
+        with self.assertRaisesRegex(ValueError, "reference must hold .* these are bits"):
+            MMDLoss()(spins, (reference + 1) / 2)
+        message = "spins must have a floating dtype, got torch.int64"
+        with self.assertRaisesRegex(ValueError, message):
+            MMDLoss()(spins.long(), reference)
+        with self.assertRaisesRegex(ValueError, "block_size must be >= 2 and divide the 8 rows"):
+            MMDLoss(block_size=3)(spins, reference)
 
     def test_kernel_weights_are_a_buffer(self):
         alpha = torch.tensor([0.5, 0.5])

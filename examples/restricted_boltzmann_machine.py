@@ -20,9 +20,12 @@ them out in closed form. Training is the loop of ``examples/quickstart.py`` with
 chains; it needs only the visible columns, of the data and of the samples. The script then draws
 fresh samples and measures how far their visible spins are from the nearest pattern, next to the
 data and to random spins, and it checks that number against the model's exact probabilities of
-all 4096 observations. It ends with what else the closed form gives, the free energy and the
-expected hidden spins, and with the one change that hidden units which share an edge require:
-completing every observation with sampled values of the hidden units.
+all 4096 observations. It also counts how often each pattern occurs, which the distance cannot
+see: the model gives one pattern a share of 0.32 where the data have 0.24, and the exact
+probabilities show that this is the model and not its sampler. It ends with what else the closed
+form gives, the free energy and the expected hidden spins, and with the one change that hidden
+units which share an edge require: completing every observation with sampled values of the
+hidden units.
 
 The script is the long form of the section "Hidden units" of the models guide,
 ``dwave/plugins/torch/models/README.md``. With ``--outdir`` it draws the figure of that section,
@@ -61,11 +64,13 @@ def run(device: str = "cpu", outdir: str | None = None) -> dict:
     flips = 1 - 2.0 * (torch.rand(4000, 12, generator=generator) < 0.1)
     data = patterns[torch.randint(0, 4, (4000,), generator=generator)] * flips
 
-    visible = [f"v{i}" for i in range(12)]
-    hidden = [f"h{j}" for j in range(6)]
-    edges = [(v, h) for v in visible for h in hidden]  # no edge joins two hidden units
-    torch.manual_seed(0)
-    rbm = GraphRestrictedBoltzmannMachine(visible + hidden, edges, hidden_nodes=hidden)
+    visible = [f"visible{i}" for i in range(12)]
+    hidden = [f"hidden{j}" for j in range(6)]
+    edges = [(v, u) for v in visible for u in hidden]  # no edge joins two hidden units
+    # The one draw of a model, its random initial quadratic biases, takes a generator
+    rbm = GraphRestrictedBoltzmannMachine(
+        visible + hidden, edges, hidden_nodes=hidden, generator=generator
+    )
 
     # The two layers of a restricted Boltzmann machine are the two blocks of a block-Gibbs sampler:
     # each sweep samples all units of one layer given the other layer, and then the other layer.
@@ -78,7 +83,8 @@ def run(device: str = "cpu", outdir: str | None = None) -> dict:
 
     optimizer = torch.optim.SGD(rbm.parameters(), lr=0.05)
     for step in range(500):
-        x = data[torch.randint(len(data), (500,), generator=generator)]  # (500, 12): visible only
+        # A batch of the data, shape (500, 12): the visible units only
+        batch = data[torch.randint(len(data), (500,), generator=generator)]
 
         # Negative phase: advance the persistent chains by one sweep, and keep the visible columns
         samples = sampler.sample()[:, rbm.visible_idx]  # (500, 12): the visible columns of all 18
@@ -87,9 +93,9 @@ def run(device: str = "cpu", outdir: str | None = None) -> dict:
 
         # The hidden units of a restricted Boltzmann machine are not adjacent, so the objective
         # sums them out exactly: for the observations (the positive phase) and for the samples.
-        # Whole samples, as in rbm.quasi_objective(x, sampler.sample()), give the same expected
-        # gradient with a higher variance.
-        rbm.quasi_objective(x, samples).backward()
+        # Whole samples, samples=sampler.sample(), give the same expected gradient with a higher
+        # variance.
+        rbm.quasi_objective(data=batch, samples=samples).backward()
         optimizer.step()
 
     def differing(spins: torch.Tensor) -> torch.Tensor:
@@ -107,7 +113,7 @@ def run(device: str = "cpu", outdir: str | None = None) -> dict:
 
     # Fresh samples: new chains that start from random spins and make 200 sweeps. A sample holds
     # all 18 nodes; rbm.visible_idx holds the positions of the visible nodes among them
-    fresh = BlockSampler(rbm, num_chains=2000, schedule=[1.0] * 200, seed=1).to(device).sample()
+    fresh = BlockSampler(rbm, num_chains=2000, seed=1).to(device).sample(sweeps=200)
     fresh_visible = fresh[:, rbm.visible_idx]
     random_spins = (2.0 * torch.randint(0, 2, (2000, 12), generator=generator) - 1).to(device)
 
@@ -128,6 +134,9 @@ def run(device: str = "cpu", outdir: str | None = None) -> dict:
     print(f"  fresh samples of the model {results['samples']:.3f}, data {results['data']:.3f}, "
           f"random spins {results['random']:.3f}")
     print(f"  the model exactly, from its probabilities of all 4096 observations: {exact:.3f}")
+    # How often each pattern occurs, which the distance cannot see. Samples that differ from the
+    # data here leave two readings: a model that over-weights a pattern, or chains that have not
+    # mixed between the patterns. The exact shares of the model decide between the two
     print("Share of the rows that are nearest to each pattern:")
     for name, label in (("data", "data"), ("samples", "fresh samples"), ("exact", "the model")):
         formatted = ", ".join(f"{share:.2f}" for share in results[f"shares_{name}"])
@@ -141,7 +150,8 @@ def run(device: str = "cpu", outdir: str | None = None) -> dict:
     print(f"Free energy: {float(free_patterns.mean()):.1f} on average for the four patterns, "
           f"{float(free_random.mean()):.1f} for random spins")
     # What the hidden units encode. pad_visible marks them as unknown (nan) beside each row, and
-    # conditional_expectation replaces every unknown by its expected spin given the row
+    # conditional_expectation replaces every unknown by its expected spin given the row. The six
+    # columns that rbm.hidden_idx selects are the nodes of rbm.hidden_nodes, in that order
     codes = rbm.conditional_expectation(rbm.pad_visible(patterns))[:, rbm.hidden_idx]  # (4, 6)
     print("Signs of the expected hidden spins given each of the four patterns:")
     for row in codes.sign().int().tolist():
@@ -149,14 +159,17 @@ def run(device: str = "cpu", outdir: str | None = None) -> dict:
 
     # Hidden units that share an edge cannot be summed out: free_energy raises, and so does
     # quasi_objective when it is given rows of visible spins only. The sampler fills the hidden
-    # spins in instead: for every row it runs its schedule from random hidden spins with the
-    # visible spins held fixed. That takes any number of rows and leaves the chains alone.
+    # spins in instead: for every row it starts from random hidden spins and makes the five
+    # sweeps that the call states, with the visible spins held fixed. That takes any number of
+    # rows and leaves the chains alone.
     connected = GraphRestrictedBoltzmannMachine(
-        visible + hidden, edges + [("h0", "h1")], hidden_nodes=hidden
+        visible + hidden, edges + [("hidden0", "hidden1")], hidden_nodes=hidden, generator=generator
     )
-    sampler = BlockSampler(connected, num_chains=500, schedule=[1.0] * 5, seed=0).to(device)
-    completed = sampler.complete(x)  # (500, 1, 18): each row of x with 1 sample of its hidden spins
-    connected.quasi_objective(completed, sampler.sample()).backward()  # whole rows on both sides
+    sampler = BlockSampler(connected, num_chains=500, seed=0).to(device)
+    # Shape (500, 1, 18): each row of the batch with its hidden spins sampled
+    completed = sampler.complete(batch, sweeps=5)
+    # Whole rows on both sides
+    connected.quasi_objective(data=completed, samples=sampler.sample()).backward()
     print(f"With an edge between two hidden units (connected_hidden={connected.connected_hidden}): "
           f"observations completed to shape {tuple(completed.shape)}")
 

@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests of the Hamming-isotropic kernel battery: the profile tables against exact integer and
-rational arithmetic, the spectra against direct enumeration, and the differentiable sums against
-the tables and against finite differences."""
+rational arithmetic, the spectra against direct enumeration and against the eigendecomposition
+of the kernel matrix, the differentiable sums against the tables and against finite differences,
+and the unbiased estimate of the squared MMD against its evaluation pair by pair."""
 
 import math
 import unittest
@@ -29,7 +30,12 @@ from dwave.plugins.torch.kernels import (
     KravchukSums,
     kernel_means,
     kernel_profiles,
+    kernel_spectrum,
+    squared_mmd,
+    squared_mmd_leave_one_out,
+    unbiased_mmd,
     uniform_kernel_mean,
+    validate_alpha,
 )
 from tests.helper_functions import enumerate_walsh
 
@@ -79,19 +85,27 @@ class TestProfiles(unittest.TestCase):
         for bad in (0, -1):
             with self.assertRaisesRegex(ValueError, "^dim must be", msg=repr(bad)):
                 kernel_profiles(bad)
+        # an integer table would hold the profiles truncated toward zero
+        with self.assertRaisesRegex(ValueError, "dtype must be a floating dtype, got torch.int64"):
+            kernel_profiles(n, dtype=torch.long)
 
-    def test_log_binomials_match_exact_binomials(self):
-        # the lgamma route to C(dim, k) behind the uniform distance law: every binomial to
-        # ~1e-12 relative where it is representable, finite past the float ceiling
+    def test_uniform_distance_law_matches_exact_binomials(self):
+        # the Binomial(dim, 1/2) law of the distance to a uniform draw, C(dim, d) / 2^dim, which
+        # weights the profile in `uniform_kernel_mean`: the mean of the profile that is 1 at one
+        # distance and 0 elsewhere is the probability of that distance. Every probability to
+        # ~1e-12 relative, and finite where the binomial itself is past the float ceiling
         # (C(4800, 2400) ~ 1e1443)
         for dim in (1, 2, 8, 200):
-            got = kernels._log_binomials(dim).exp().numpy()
-            exact = np.array([math.comb(dim, k) for k in range(dim + 1)], dtype=float)
+            got = uniform_kernel_mean(torch.eye(dim + 1, dtype=torch.float64)).numpy()
+            exact = np.array([float(Fraction(math.comb(dim, d), 2**dim)) for d in range(dim + 1)])
             np.testing.assert_allclose(got, exact, rtol=1e-12, err_msg=f"dim={dim}")
-        big = kernels._log_binomials(4800)
-        self.assertEqual(tuple(big.shape), (4801,))
-        self.assertTrue(bool(torch.isfinite(big).all()))
-        self.assertAlmostEqual(float(big[2400]), math.log(math.comb(4800, 2400)), delta=1e-9)
+        central = torch.zeros(4801, dtype=torch.float64)
+        central[2400] = 1.0
+        exact = float(Fraction(math.comb(4800, 2400), 2**4800))
+        self.assertAlmostEqual(float(uniform_kernel_mean(central)) / exact, 1.0, delta=1e-9)
+        # the law sums to one, to the few 1e-12 relative that the lgamma route keeps at dim = 4800
+        total = uniform_kernel_mean(torch.ones(4801, dtype=torch.float64))
+        self.assertAlmostEqual(float(total), 1.0, delta=1e-10)
 
     def test_gaussian_bandwidth_is_sqrt_n(self):
         # the Gaussian kernel exp(-d_H / sigma) at sigma = sqrt(n): on spins d_H = ||x - y||^2 / 4,
@@ -120,7 +134,7 @@ class TestProfiles(unittest.TestCase):
         # the normalized recurrence keeps every order representable at any (n, k): these
         # degrees overflow the raw-row route (C(4800, 165) > 1.8e308)
         n = 4800
-        rows = kernels._normalized_kravchuk_matrix(n)
+        rows = kernel_profiles(n)
         for k in (165, 300):
             prof = rows[k]
             self.assertEqual(float(prof[0]), 1.0)  # unit diagonal, exact
@@ -135,7 +149,7 @@ class TestProfiles(unittest.TestCase):
         # rows are exact, and a reflected row equals its swept partner to the sign
         n = 4800
         d = np.arange(n + 1)
-        rows = kernels._normalized_kravchuk_matrix(n).numpy()
+        rows = kernel_profiles(n).numpy()
         np.testing.assert_array_equal(rows[4800], (-1.0) ** d)
         np.testing.assert_allclose(rows[4799], (-1.0) ** d * (n - 2 * d) / n, atol=1e-15)
         np.testing.assert_array_equal(rows[4635], (-1.0) ** d * rows[165])
@@ -168,19 +182,21 @@ class TestProfiles(unittest.TestCase):
 
 
 class TestSpectra(unittest.TestCase):
-    """Spectral identities against direct enumeration (n = 8: all 256 states and subsets)."""
+    """Spectral identities against direct enumeration (n = 8: all 256 configurations and
+    subsets)."""
 
     n = 8
 
     @classmethod
     def setUpClass(cls):
         n = cls.n
-        cls.states, cls.orders, cls.chi = enumerate_walsh(n)
-        cls.dh = (n - cls.states.astype(np.int32) @ cls.states.astype(np.int32).T) >> 1
+        cls.configurations, cls.orders, cls.chi = enumerate_walsh(n)
+        integers = cls.configurations.astype(np.int32)
+        cls.dh = (n - integers @ integers.T) >> 1
         cls.table = kernel_profiles(n).numpy()  # (9, 9): row 0 gaussian, row k order k
         # order spectra by direct enumeration, the machinery-free oracle:
         # lambda_S = 2^-n sum_u f(#neg(u)) chi_S(u), one value per subset
-        cls.neg = ((1 - cls.states) // 2).sum(axis=1)
+        cls.neg = ((1 - cls.configurations) // 2).sum(axis=1)
         cls.lam_by_subset = np.stack([(cls.chi @ row[cls.neg]) / (1 << n) for row in cls.table])
         cls.lam = np.array(
             [[ls[cls.orders == j][0] for j in range(n + 1)] for ls in cls.lam_by_subset]
@@ -275,6 +291,71 @@ class TestSpectra(unittest.TestCase):
         for bad in (torch.ones((5, 1, 2)), torch.ones(1), torch.tensor(1.0)):
             with self.assertRaisesRegex(ValueError, "profiles"):
                 uniform_kernel_mean(bad)
+        # a table that is not a tensor is refused by name, as by `kernel_spectrum`
+        for bad, kind in (([1.0, 0.5, 0.25], "list"), (kernel_profiles(self.n).numpy(), "ndarray")):
+            with self.assertRaisesRegex(TypeError, f"profiles must be a torch.Tensor, got {kind}"):
+                uniform_kernel_mean(bad)
+        # in an integer dtype the distance law would be truncated to zeros, and the mean with it
+        with self.assertRaisesRegex(ValueError, "profiles must have a floating dtype, got torch.int64"):
+            uniform_kernel_mean(torch.ones(3, self.n + 1, dtype=torch.long))
+
+    def test_kernel_spectrum_is_the_eigendecomposition_of_the_kernel_matrix(self):
+        # The matrix of a kernel over all 2^n configurations has the eigenvalue 2^n lambda_j
+        # once for each of the C(n, j) parities of order j, and the parities are its
+        # eigenvectors. A profile drawn at random has no structure that could hide an error
+        n, count = self.n, 1 << self.n
+        generator = torch.Generator().manual_seed(0)
+        profile = torch.randn(n + 1, dtype=torch.float64, generator=generator)
+        spectrum = kernel_spectrum(profile)
+        self.assertEqual((n + 1,), tuple(spectrum.shape))
+        matrix = profile[torch.as_tensor(self.dh, dtype=torch.long)]  # (2^n, 2^n)
+        with self.subTest("Eigenvalues, with their multiplicities"):
+            multiplicities = torch.tensor([math.comb(n, j) for j in range(n + 1)])
+            expected = torch.repeat_interleave(count * spectrum, multiplicities).sort().values
+            torch.testing.assert_close(torch.linalg.eigvalsh(matrix), expected, rtol=0, atol=1e-10)
+        with self.subTest("Eigenvectors: every parity, with the eigenvalue of its order"):
+            chi = torch.as_tensor(self.chi)  # (2^n, 2^n): row S is the parity of the subset S
+            orders = torch.as_tensor(self.orders)
+            expected = count * spectrum[orders, None] * chi
+            torch.testing.assert_close(chi @ matrix, expected, rtol=0, atol=1e-10)
+
+    def test_kernel_spectrum_of_the_battery(self):
+        n = self.n
+        table = kernel_profiles(n)
+        spectrum = kernel_spectrum(table)
+        self.assertEqual((n + 1, n + 1), tuple(spectrum.shape))  # row: kernel, column: order
+        np.testing.assert_allclose(spectrum.numpy(), self.lam, atol=1e-14)  # by enumeration
+        torch.testing.assert_close(spectrum[:, 0], uniform_kernel_mean(table), rtol=0, atol=1e-15)
+        with self.subTest("Closed forms at a dimension that cannot be enumerated"):
+            dim = 48
+            table = kernel_profiles(dim)
+            spectrum = kernel_spectrum(table)
+            binomials = torch.tensor([math.comb(dim, k) for k in range(dim + 1)], dtype=torch.float64)
+            # an order-k kernel is a single band: 1 / C(dim, k) at order k and nothing elsewhere
+            torch.testing.assert_close(spectrum[1:], torch.diag(1 / binomials)[1:], rtol=0, atol=1e-13)
+            # the Gaussian kernel decays geometrically, until rounding takes over
+            a = math.exp(-1 / math.sqrt(dim))
+            orders = torch.arange(10, dtype=torch.float64)
+            gaussian = ((1 + a) / 2) ** dim * ((1 - a) / (1 + a)) ** orders
+            torch.testing.assert_close(spectrum[0, :10], gaussian, rtol=1e-6, atol=0)
+            # kernel weights: alpha_k / C(dim, k) at order k, and no order-0 component
+            alpha = torch.rand(dim, dtype=torch.float64, generator=torch.Generator().manual_seed(1))
+            weighted = kernel_spectrum(alpha @ table[1:])
+            torch.testing.assert_close(weighted[1:], alpha / binomials[1:], rtol=0, atol=1e-13)
+            self.assertAlmostEqual(float(weighted[0]), 0.0, places=13)
+        with self.subTest("A kernel that is no kernel shows a negative eigenvalue"):
+            improper = kernel_spectrum(-kernel_profiles(16)[2])
+            self.assertAlmostEqual(float(improper.min()), -1 / math.comb(16, 2), places=14)
+        with self.subTest("The result has the dtype of the profiles"):
+            single = kernel_spectrum(kernel_profiles(n, dtype=torch.float32))
+            self.assertEqual(torch.float32, single.dtype)
+            np.testing.assert_allclose(single.numpy(), self.lam, atol=1e-7)
+        with self.subTest("Validation"):
+            with self.assertRaisesRegex(TypeError, "profiles must be a torch.Tensor, got list"):
+                kernel_spectrum([1.0, 0.5, 0.25])
+            for bad in (torch.ones(5, dtype=torch.long), torch.tensor(1.0), torch.ones(3, 1)):
+                with self.assertRaisesRegex(ValueError, "profiles must be a floating tensor of shape"):
+                    kernel_spectrum(bad)
 
 
 class TestExactTables(unittest.TestCase):
@@ -285,8 +366,8 @@ class TestExactTables(unittest.TestCase):
         # exactly, the central row at n = 200 has lambda_2 ~ -1.3e-48 and lambda_200 ~ 1.9e-46
         # against an intended band of 1/C(200, 100) = 1.1e-59, and at that degree no binary64
         # table is (the correctly rounded exact profile leaks ~2e-48 too). The contract is the
-        # precision bound on _normalized_kravchuk_matrix: every entry within eps <= 2e-14 of the
-        # exact rational, hence every eigenvalue within eps of the single band (lambda_j = 2^-n
+        # precision bound on the order rows of kernel_profiles: every entry within eps <= 2e-14 of
+        # the exact rational, hence every eigenvalue within eps of the single band (lambda_j = 2^-n
         # sum_d f(d) K_d(j) with |K_d(j)| <= C(n, d)) and every score exact to 4 eps.
         for n, k in ((24, 12), (48, 24), (100, 50), (200, 100)):
             rows = exact_integer_rows(n, n)
@@ -332,6 +413,10 @@ class TestExactTables(unittest.TestCase):
             self.assertLessEqual(abs(lam_k - Fraction(1, binom[k])), weighted, f"n={n} k={k}")
             off = max(abs(exact_eigenvalue(table, j, n, rows)) for j in range(n + 1) if j != k)
             leak[(n, k)] = off * binom[k]  # largest off-band eigenvalue, in units of the band
+        # A pinned value: the relative error of the on-band eigenvalue of the binary64 table at
+        # n = 200, k = 100, as the exact rational arithmetic of this test gave it. It depends
+        # on the rounding of every entry of the row, so it moves if the recurrence of
+        # kernel_profiles is evaluated in another order; the contract is the bound above
         self.assertAlmostEqual(float(rel[(200, 100)]) / 1.046e-16, 1.0, places=2)
         self.assertGreater(math.comb(100, 50), 5e13)  # past the certificate's threshold ...
         self.assertLess(leak[(100, 50)], Fraction(5, 100))  # ... yet the band still dominates
@@ -407,11 +492,17 @@ class TestExactTables(unittest.TestCase):
                 self.assertGreater(min(lam), Fraction(0))  # ... so the table is exactly PSD
             if n == 24:
                 self.assertLess(lam[22], Fraction(0))
+                # A pinned value, the -1.28e-19 of the comment at the head of this test: the
+                # order-22 eigenvalue of the binary64 table at n = 24, as the exact rational
+                # transform of this test gave it. It moves only if torch.exp rounds an entry
+                # of the table in another way; the contract is the leakage bound above
                 self.assertAlmostEqual(float(lam[22]) / -1.2805e-19, 1.0, places=3)
                 self.assertGreater(lam0 * rho**22, 0)  # the kernel's eigenvalue is positive
                 dec22 = Decimal(lam[22].numerator) / Decimal(lam[22].denominator)
                 self.assertGreaterEqual(dec22, -4 * max(delta))  # inside the score tolerance
-        # the documented leakage orders: 16 at n = 24, 14 at n = 48, 11 at n = 200
+        # Pinned values: the first orders j* at which the Gaussian kernel's eigenvalue falls
+        # below the leakage of the binary64 table, as the loop above computed them: 16 at
+        # n = 24, 14 at n = 48, 11 at n = 200. They move only with the rounding of the table
         self.assertEqual((j_star_seen[24], j_star_seen[48], j_star_seen[200]), (16, 14, 11))
 
 
@@ -535,6 +626,158 @@ class TestKravchukSums(unittest.TestCase):
                     kernel_means(distances, n, bad)
             with self.assertRaisesRegex(ValueError, "alpha"):
                 kernel_means(distances, n, [1.0] * 6)
+
+    def test_integer_distances_are_refused(self):
+        # The sums are written in the dtype of the distances, so integer distances used to
+        # truncate every sum toward zero. At four spins and the distances 0, 1, 2 the order
+        # kernels are R_1 = (1, 1/2, 0), R_2 = (1, 0, -1/3), R_3 = (1, -1/2, 0) and
+        # R_4 = (1, -1, 1): the order-1 sum 3/2 became 1, and its mean 1/3 in place of 1/2
+        n = 4
+        means = kernel_means(torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64), n)
+        gaussian = (1 + math.exp(-1 / 2) + math.exp(-1)) / 3
+        expected = torch.tensor([gaussian, 1 / 2, 2 / 9, 1 / 6, 1 / 3], dtype=torch.float64)
+        torch.testing.assert_close(means, expected, rtol=0, atol=1e-15)
+        for integers in (torch.tensor([0, 1, 2]), torch.tensor([0, 1, 2], dtype=torch.int8),
+                         torch.tensor([False, True, True])):
+            with self.subTest(dtype=integers.dtype):
+                dtype = str(integers.dtype).replace(".", r"\.")
+                with self.assertRaisesRegex(ValueError, f"distances must have a floating dtype, got {dtype}"):
+                    kernel_means(integers, n)
+                with self.assertRaisesRegex(ValueError, f"d must have a floating dtype, got {dtype}"):
+                    KravchukSums.apply(integers, n)
+        with self.subTest("Other layouts that have no mean"):
+            with self.assertRaisesRegex(TypeError, "distances must be a torch.Tensor, got list"):
+                kernel_means([0.0, 1.0, 2.0], n)
+            with self.assertRaisesRegex(ValueError, "without dimensions"):
+                kernel_means(torch.tensor(1.0), n)
+            with self.assertRaisesRegex(ValueError, "at least one distance"):
+                kernel_means(torch.zeros(2, 0), n)
+            with self.assertRaisesRegex(ValueError, "^dim must be >= 1"):
+                kernel_means(torch.tensor([0.0, 1.0]), 0)
+
+    def test_validate_alpha(self):
+        validate_alpha(torch.tensor([0.5, 0.0, 0.5]))
+        validate_alpha(torch.tensor([0.5, 0.0, 0.5]), 3)
+        refused = (torch.ones(2), torch.ones(1, 3), -torch.ones(3), torch.zeros(3),
+                   torch.tensor([1.0, math.nan, 1.0]), [1.0, 1.0, 1.0])
+        for bad in refused:
+            with self.assertRaisesRegex(ValueError, "^alpha must"):
+                validate_alpha(bad, 3)
+        with self.assertRaisesRegex(ValueError, "at least one weight"):
+            validate_alpha(torch.ones(0))
+        # the name it had while it was private is gone: every importer uses the public one
+        self.assertFalse(hasattr(kernels, "_validate_alpha"))
+
+
+def pairwise_mmd(spins: torch.Tensor, reference: torch.Tensor, profile: torch.Tensor) -> float:
+    """The unbiased estimate of the squared MMD between spins and a reference under one kernel,
+    written out pair by pair with the kernel read off its profile."""
+    n = spins.shape[1]
+
+    def kernel(a: torch.Tensor, b: torch.Tensor) -> float:
+        return float(profile[round((n - float(a @ b)) / 2)])
+
+    def within(rows: torch.Tensor) -> float:
+        pairs = [kernel(a, b) for i, a in enumerate(rows) for j, b in enumerate(rows) if i != j]
+        return sum(pairs) / len(pairs)
+
+    cross = sum(kernel(a, b) for a in spins for b in reference)
+    return within(spins) + within(reference) - 2 * cross / (len(spins) * len(reference))
+
+
+class TestSquaredMMD(unittest.TestCase):
+    """The unbiased estimate of the squared MMD: the formula on three mean kernel values, and
+    its evaluation between samples at real distances."""
+
+    def setUp(self):
+        self.generator = torch.Generator().manual_seed(0)
+
+    def spins(self, *shape: int) -> torch.Tensor:
+        return 2.0 * torch.randint(0, 2, shape, generator=self.generator).double() - 1
+
+    def soft(self, *shape: int) -> torch.Tensor:
+        return torch.tanh(torch.randn(shape, dtype=torch.float64, generator=self.generator))
+
+    def test_unbiased_mmd_is_the_formula(self):
+        within_x = torch.tensor([[0.5, 0.25], [1.0, 0.0]])
+        within_y = torch.tensor([0.75, 0.5])
+        cross = torch.tensor(0.125)
+        # within_x + within_y - 2 * cross, in the broadcast shape of the three
+        self.assertEqual(unbiased_mmd(within_x, within_y, cross).tolist(), [[1.0, 0.5], [1.5, 0.25]])
+        with self.subTest("A distribution in closed form: the uniform one"):
+            # its mean kernel value is lambda_0 within itself and across to any sample, which
+            # leaves the sample's own mean minus lambda_0
+            lambda_0 = uniform_kernel_mean(kernel_profiles(6))  # (7,)
+            within = torch.rand(4, 7, dtype=torch.float64, generator=self.generator)
+            torch.testing.assert_close(unbiased_mmd(within, lambda_0, lambda_0), within - lambda_0)
+
+    def test_squared_mmd_pair_by_pair(self):
+        # One estimate per batch element and per kernel. On spins every one is the estimate
+        # written out pair by pair, with the kernel read off the profile table
+        n = 5
+        table = kernel_profiles(n)
+        spins, shared, per_set = self.spins(2, 3, 6, n), self.spins(4, n), self.spins(2, 3, 4, n)
+        for name, reference in (("one reference sample for all", shared), ("one per set", per_set)):
+            with self.subTest(name):
+                estimates = squared_mmd(spins, reference)
+                self.assertEqual((2, 3, n + 1), tuple(estimates.shape))
+                for b in range(2):
+                    for c in range(3):
+                        rows = reference if reference.ndim == 2 else reference[b, c]
+                        expected = [pairwise_mmd(spins[b, c], rows, profile) for profile in table]
+                        torch.testing.assert_close(
+                            estimates[b, c], torch.tensor(expected, dtype=torch.float64), rtol=0, atol=1e-13
+                        )
+        with self.subTest("Kernel weights put their combination of the order kernels at entry 0"):
+            alpha = torch.rand(n, dtype=torch.float64, generator=self.generator)
+            plain, weighted = squared_mmd(spins, per_set), squared_mmd(spins, per_set, alpha)
+            torch.testing.assert_close(weighted[..., 1:], plain[..., 1:], rtol=0, atol=0)
+            torch.testing.assert_close(weighted[..., 0], plain[..., 1:] @ alpha)
+        with self.subTest("Unbatched samples give one row of estimates"):
+            self.assertEqual((n + 1,), tuple(squared_mmd(spins[0, 0], shared).shape))
+
+    def test_blocks_are_batch_elements(self):
+        # Nothing is averaged over the leading dimensions: rows cut into blocks along a new
+        # dimension give one estimate per block, that of a call on the block alone
+        n = 4
+        spins, reference = self.soft(12, n), self.spins(12, n)
+        per_block = squared_mmd(spins.unflatten(0, (-1, 4)), reference.unflatten(0, (-1, 4)))
+        self.assertEqual((3, n + 1), tuple(per_block.shape))
+        for b in range(3):
+            rows = slice(4 * b, 4 * b + 4)
+            torch.testing.assert_close(per_block[b], squared_mmd(spins[rows], reference[rows]))
+
+    def test_leave_one_out_is_the_estimate_without_each_sample(self):
+        n = 4
+        spins, alpha = self.soft(2, 6, n), torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float64)
+        for reference in (self.soft(5, n), self.soft(2, 5, n)):
+            for weights in (None, alpha):
+                with self.subTest(reference=tuple(reference.shape), alpha=weights is not None):
+                    values = squared_mmd_leave_one_out(spins, reference, weights)
+                    self.assertEqual((2, 6, n + 1), tuple(values.shape))
+                    for m in range(6):
+                        others = spins[:, [k for k in range(6) if k != m]]
+                        torch.testing.assert_close(values[:, m], squared_mmd(others, reference, weights))
+
+    def test_gradients_reach_both_arguments(self):
+        # on soft spins the estimates are smooth in the samples and in the reference
+        spins, reference = self.soft(4, 3).requires_grad_(), self.soft(3, 3).requires_grad_()
+        alpha = torch.tensor([0.5, 0.2, 0.3], dtype=torch.float64)
+        for function in (squared_mmd, squared_mmd_leave_one_out):
+            for weights in (None, alpha):
+                with self.subTest(function=function.__name__, alpha=weights is not None):
+                    self.assertTrue(torch.autograd.gradcheck(
+                        lambda a, b: function(a, b, weights), (spins, reference), eps=1e-6, atol=1e-6
+                    ))
+
+    def test_two_dtypes_are_scored_in_the_wider_one(self):
+        spins, reference = self.spins(2, 6, 4), self.soft(5, 4)
+        alpha = torch.tensor([0.4, 0.3, 0.2, 0.1])  # float32
+        for function in (squared_mmd, squared_mmd_leave_one_out):
+            with self.subTest(function=function.__name__):
+                mixed = function(spins.float(), reference, alpha)
+                self.assertEqual(torch.float64, mixed.dtype)
+                torch.testing.assert_close(mixed, function(spins, reference, alpha.double()))
 
 
 if __name__ == "__main__":

@@ -25,11 +25,11 @@ from dwave.plugins.torch.graph import GraphIndex
 class ConstantSampler(TorchSampler):
     """Returns the all-ones state."""
 
-    def sample(self, x=None, num_samples=1):
-        if x is None:
+    def sample(self, spins=None, num_samples=1):
+        if spins is None:
             return torch.ones(num_samples, self.model.n_nodes)
-        x, clamp_mask, batch_shape = self._validate_conditional_input(x)
-        completed = torch.where(clamp_mask, x, torch.ones_like(x))
+        spins, clamp_mask, batch_shape = self.validate_partial_spins(spins)
+        completed = torch.where(clamp_mask, spins, torch.ones_like(spins))
         completed = completed.unsqueeze(-2).repeat_interleave(num_samples, -2)
         return completed.reshape(*batch_shape, num_samples, -1)
 
@@ -53,7 +53,7 @@ class TestTorchSampler(unittest.TestCase):
             EmptySubClass(self.model)  # type: ignore
 
         class OnlySample(TorchSampler):
-            def sample(self, x=None):
+            def sample(self, spins=None):
                 return torch.ones(1, 3)
 
         with self.assertRaises(TypeError):
@@ -68,15 +68,24 @@ class TestTorchSampler(unittest.TestCase):
         torch.testing.assert_close(sampler.sample(), torch.ones(1, 3))
         with self.subTest("Calling the sampler is equivalent to sampling"):
             torch.testing.assert_close(sampler(), torch.ones(1, 3))
-            x = torch.tensor([[-1.0, float("nan"), -1.0]])
-            torch.testing.assert_close(sampler(x), torch.tensor([[[-1.0, 1.0, -1.0]]]))
+            spins = torch.tensor([[-1.0, float("nan"), -1.0]])
+            torch.testing.assert_close(sampler(spins), torch.tensor([[[-1.0, 1.0, -1.0]]]))
+        with self.subTest("The call passes the keywords of `sample` on"):
+            self.assertEqual((4, 3), tuple(sampler(num_samples=4).shape))
+            self.assertEqual((1, 4, 3), tuple(sampler(spins, num_samples=4).shape))
+            with self.assertRaises(TypeError):  # as `sample` itself refuses it
+                sampler(spins, sweeps=2)
 
     def test_model_is_submodule(self):
         sampler = ConstantSampler(self.model)
         self.assertIsInstance(sampler, torch.nn.Module)
         self.assertIs(self.model, sampler.model)
         self.assertListEqual([self.model], list(sampler.children()))
-        self.assertSetEqual({"model.linear", "model.quadratic"}, set(sampler.state_dict()))
+        # the sampler's checkpoint is the model's, nested: its biases and whatever else it saves
+        self.assertSetEqual(
+            {f"model.{key}" for key in self.model.state_dict()}, set(sampler.state_dict())
+        )
+        self.assertTrue({"model.linear", "model.quadratic"} <= set(sampler.state_dict()))
         self.assertEqual(len(list(self.model.parameters())), len(list(sampler.parameters())))
 
         with self.subTest("Moving the sampler moves the model"):
@@ -92,65 +101,149 @@ class TestTorchSampler(unittest.TestCase):
         spins = sampler.sample_biases(torch.zeros(2, 3), torch.zeros(2, 2))
         self.assertEqual((2, 1, 3), tuple(spins.shape))
 
-        with self.subTest("Methods that need parameters require a Boltzmann machine"):
-            with self.assertRaisesRegex(TypeError, "GraphRestrictedBoltzmannMachine"):
+        with self.subTest("Methods that need biases of the module say that it holds none"):
+            with self.assertRaisesRegex(TypeError, "GraphIndex, which holds no biases of its own"):
+                sampler.validate_partial_spins(torch.ones(1, 3))
+            with self.assertRaisesRegex(TypeError, "GraphIndex, which holds no biases of its own"):
+                sampler.model_biases()
+            with self.assertRaisesRegex(TypeError, "only a GraphRestrictedBoltzmannMachine has"):
                 sampler.complete(torch.ones(1, 3))
-            with self.assertRaisesRegex(TypeError, "GraphRestrictedBoltzmannMachine"):
-                sampler._validate_conditional_input(torch.ones(1, 3))
 
         with self.subTest("An Ising layer is a graph module"):
             layer = Ising(list("abc"), [("a", "b")])
             self.assertIs(layer, ConstantSampler(layer).model)
 
+    def test_any_graph_module_that_holds_biases(self):
+        # A sampler draws from the biases that its module holds, whatever the class of the
+        # module: here one field shared by all nodes and one coupling shared by all edges
+        class Tied(GraphIndex):
+            def __init__(self, nodes, edges):
+                super().__init__(nodes, edges)
+                self.field = torch.nn.Parameter(torch.tensor(0.2, dtype=torch.float64))
+                self.coupling = torch.nn.Parameter(torch.tensor(-0.3, dtype=torch.float64))
+
+            linear = property(lambda self: self.field.expand(self.n_nodes))
+            quadratic = property(lambda self: self.coupling.expand(self.n_edges))
+
+        tied = Tied(list("abc"), [("a", "b"), ("b", "c")])
+        sampler = ConstantSampler(tied)
+        linear, quadratic = sampler.model_biases()
+        torch.testing.assert_close(linear, torch.full((3,), 0.2, dtype=torch.float64))
+        torch.testing.assert_close(quadratic, torch.full((2,), -0.3, dtype=torch.float64))
+        self.assertFalse(linear.requires_grad or quadratic.requires_grad)
+
+        with self.subTest("Partially observed spins take the dtype of its biases"):
+            spins = torch.tensor([[1.0, torch.nan, -1.0]])
+            out, clamp_mask, batch_shape = sampler.validate_partial_spins(spins)
+            self.assertEqual(torch.float64, out.dtype)
+            torch.testing.assert_close(sampler.sample(spins), torch.tensor([[[1.0, 1.0, -1.0]]]).double())
+
+        with self.subTest("Hidden units exist in the model class alone"):
+            with self.assertRaisesRegex(
+                TypeError, "only a GraphRestrictedBoltzmannMachine has; .* bound to a Tied"
+            ):
+                sampler.complete(torch.ones(1, 3))
+
+        with self.subTest("Biases that are not finite are refused"):
+            with torch.no_grad():
+                tied.coupling.fill_(float("inf"))
+            with self.assertRaisesRegex(ValueError, "quadratic.*finite"):
+                sampler.model_biases()
+
     def test_complete(self):
         model = GRBM(list("abc"), [("a", "b"), ("b", "c")], hidden_nodes=["b"])
         sampler = ConstantSampler(model)
-        x = torch.tensor([[1.0, -1.0], [-1.0, -1.0]], requires_grad=True)
-        completed = sampler.complete(x)
+        spins = torch.tensor([[1.0, -1.0], [-1.0, -1.0]], requires_grad=True)
+        completed = sampler.complete(spins)
         self.assertEqual((2, 1, 3), tuple(completed.shape))
-        torch.testing.assert_close(completed[:, 0, [0, 2]], x.detach())
+        torch.testing.assert_close(completed[:, 0, [0, 2]], spins.detach())
         self.assertTrue(torch.all(completed[..., 1] == 1))
 
         with self.subTest("Gradients propagate to the observations"):
             completed.sum().backward()
-            torch.testing.assert_close(x.grad, torch.ones(2, 2))
+            torch.testing.assert_close(spins.grad, torch.ones(2, 2))
 
         with self.subTest("Keyword arguments are passed on to sample"):
-            completed = sampler.complete(x.detach().reshape(2, 1, 2), num_samples=3)
+            completed = sampler.complete(spins.detach().reshape(2, 1, 2), num_samples=3)
             self.assertEqual((2, 1, 3, 3), tuple(completed.shape))
-            self.assertTrue(torch.all(completed[..., [0, 2]] == x.detach().reshape(2, 1, 1, 2)))
+            self.assertTrue(torch.all(completed[..., [0, 2]] == spins.detach().reshape(2, 1, 1, 2)))
             self.assertTrue(torch.all(completed[..., 1] == 1))
 
         with self.subTest("Wrong number of visible units"):
-            with self.assertRaisesRegex(ValueError, "number of visible units"):
+            with self.assertRaisesRegex(ValueError, "one column per visible unit"):
                 sampler.complete(torch.ones(2, 3))
 
-    def test_validate_conditional_input(self):
+    def test_complete_checks_the_observations(self):
+        # Observations are spins: a floating-point tensor of -1 and +1 without an unknown entry.
+        # A wrong input raises a named error before the sampler is asked for anything
+        model = GRBM(list("abc"), [("a", "b"), ("b", "c")], hidden_nodes=["b"])
+        sampler = ConstantSampler(model)
+        nan = float("nan")
+        for spins, error, message in (
+            (torch.tensor([[1, -1]]), ValueError, "must have a floating dtype, got torch.int64"),
+            (torch.tensor([[True, False]]), ValueError, "must have a floating dtype"),
+            (torch.tensor([[0.0, 1.0]]), ValueError, "must hold .* 0s and 1s: these are bits"),
+            # an unknown entry among the observations used to come back as NaN in the result
+            (torch.tensor([[nan, 1.0]]), ValueError, r"must hold only -1 and \+1; 1 of 2"),
+            (torch.tensor([[0.5, 1.0]]), ValueError, r"must hold only -1 and \+1"),
+            ([[1.0, -1.0]], TypeError, "must be a torch.Tensor, got list"),
+        ):
+            with self.assertRaisesRegex(error, message):
+                sampler.complete(spins)
+
+        with self.subTest("Observations in another floating dtype than the model's"):
+            completed = sampler.complete(torch.tensor([[1.0, -1.0]], dtype=torch.float64))
+            self.assertEqual(torch.float32, completed.dtype)
+            torch.testing.assert_close(completed, torch.tensor([[[1.0, 1.0, -1.0]]]))
+
+    def test_validate_chains(self):
+        # For a subclass that keeps chains: they must have the dtype and the device of the biases
+        # they are swept with, which a model cast on its own leaves behind
+        linear = torch.zeros(3)
+        self.assertIsNone(TorchSampler.validate_chains(torch.ones(2, 3), linear))
+        sampler = ConstantSampler(self.model)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "chains of the sampler are torch.float64 on cpu, but the biases of the model are "
+            "torch.float32 on cpu.*Cast or move this sampler",
+        ):
+            sampler.validate_chains(torch.ones(2, 3, dtype=torch.float64), linear)
+
+    def test_validate_partial_spins(self):
         sampler = ConstantSampler(self.model)
 
         with self.subTest("Valid input"):
-            x = torch.tensor([[1.0, float("nan"), -1.0], [float("nan"), float("nan"), 1.0]])
-            out, clamp_mask, batch_shape = sampler._validate_conditional_input(x)
-            torch.testing.assert_close(out, x, equal_nan=True)
+            spins = torch.tensor([[1.0, float("nan"), -1.0], [float("nan"), float("nan"), 1.0]])
+            out, clamp_mask, batch_shape = sampler.validate_partial_spins(spins)
+            torch.testing.assert_close(out, spins, equal_nan=True)
             self.assertListEqual(clamp_mask.tolist(), [[True, False, True], [False, False, True]])
             self.assertEqual((2,), tuple(batch_shape))
 
-        with self.subTest("Batch dimensions are flattened and integer inputs are accepted"):
-            out, clamp_mask, batch_shape = sampler._validate_conditional_input(
-                torch.ones(2, 5, 3, dtype=torch.int64)
+        with self.subTest("Batch dimensions are flattened, in the dtype of the model"):
+            out, clamp_mask, batch_shape = sampler.validate_partial_spins(
+                torch.ones(2, 5, 3, dtype=torch.float64)
             )
             self.assertEqual((10, 3), tuple(out.shape))
             self.assertEqual((2, 5), tuple(batch_shape))
             self.assertEqual(self.model.linear.dtype, out.dtype)
             self.assertTrue(clamp_mask.all())
 
+        with self.subTest("Integers, booleans and anything but a tensor are refused"):
+            for spins in (torch.ones(2, 3, dtype=torch.int64), torch.ones(2, 3, dtype=torch.bool)):
+                with self.assertRaisesRegex(ValueError, "spins must have a floating dtype"):
+                    sampler.validate_partial_spins(spins)
+            with self.assertRaisesRegex(TypeError, "spins must be a torch.Tensor, got list"):
+                sampler.validate_partial_spins([[1.0, -1.0, 1.0]])
+
         with self.subTest("Wrong shape"):
-            with self.assertRaisesRegex(ValueError, r"x must have shape \(\.\.\., 3\)"):
-                sampler._validate_conditional_input(torch.ones(2, 2))
+            with self.assertRaisesRegex(ValueError, "spins must have one column for each of the 3"):
+                sampler.validate_partial_spins(torch.ones(2, 2))
 
         with self.subTest("Non-spin values"):
-            with self.assertRaisesRegex(ValueError, "only ±1 or NaN"):
-                sampler._validate_conditional_input(torch.tensor([[0.5, 1.0, float("nan")]]))
+            with self.assertRaisesRegex(ValueError, r"spins must hold only -1, \+1 and NaN"):
+                sampler.validate_partial_spins(torch.tensor([[0.5, 1.0, float("nan")]]))
+            with self.assertRaisesRegex(ValueError, "these are bits"):
+                sampler.validate_partial_spins(torch.tensor([[0.0, 1.0, 1.0]]))
 
     def test_validate_biases(self):
         # Explicit biases are checked against the graph of the model by validate_biases

@@ -26,11 +26,14 @@ with respect to the biases. The script uses it in three ways, each on a 3-by-3 g
    model. The layer returns the mean spins of samples drawn for these biases, and the network is
    trained for 200 steps toward a target for every mean spin. The script then computes the exact
    mean spins of the trained models by enumeration, and repeats the run with chains that are too
-   short: the loss falls as far, but the exact mean spins miss their targets.
+   short: the loss falls as far, but the exact mean spins miss their targets. Two checks need
+   no enumeration. The inverse temperature fitted to the samples shows the shortest chains
+   only; sampling again with ten times the sweeps shows both.
 3. Training against data with the squared maximum mean discrepancy (MMD), a distance between
-   two sets of samples. With the statistic ``SquaredMMD()`` a *student* Boltzmann machine is
-   trained on samples of a *teacher*. The script then compares new samples of the student with
-   held-out data, before and after training and for ten repeat draws of the samples.
+   two distributions that is estimated from samples of each. With the statistic
+   ``SquaredMMD()`` a *student* Boltzmann machine is trained on samples of a *teacher*. The
+   script then compares new samples of the student with held-out data, before and after
+   training, in ten repeats of the comparison with other samples of the student.
 
 The three parts are the long form of the first three sections of
 ``dwave/plugins/torch/nn/README.md``: they run the code of that page with the same seeds. With
@@ -49,6 +52,7 @@ import torch
 from dwave.plugins.torch.models import GraphRestrictedBoltzmannMachine
 from dwave.plugins.torch.nn import Ising, Mean, SquaredMMD
 from dwave.plugins.torch.nn.functional import expectation, maximum_mean_discrepancy_loss
+from dwave.plugins.torch.pseudolikelihood import fit_inverse_temperature
 from dwave.plugins.torch.samplers import BlockSampler
 
 
@@ -81,16 +85,18 @@ def gradient_of_means() -> dict:
         graph.nodes, graph.edges, linear=0.3 * torch.randn(9), quadratic=0.5 * torch.randn(12)
     ).double()  # float64, so that the identity checked below holds to rounding
     # 20,000 samples: one Markov chain per row, each run for 50 sweeps from random spins
-    spins = BlockSampler(model, num_chains=20000, schedule=[1.0] * 50, seed=0).sample()
+    spins = BlockSampler(model, num_chains=20000, seed=0).sample(sweeps=50)
 
     mean = expectation(model, spins, Mean())  # shape (9,): the sample mean of every spin
     estimated = jacobian(mean, model)         # the step of the README, for each of the 9 means
 
     # The exact expected value of every spin, from the probabilities of all 512 configurations.
     # Autograd differentiates it through the probabilities
-    states = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=9)), dtype=torch.float64)
-    probabilities = torch.softmax(-model.energy(states), 0)
-    exact_mean = probabilities @ states
+    configurations = torch.tensor(
+        list(itertools.product([-1.0, 1.0], repeat=9)), dtype=torch.float64
+    )
+    probabilities = torch.softmax(-model.energy(configurations), 0)
+    exact_mean = probabilities @ configurations
     exact = jacobian(exact_mean, model)
 
     # For Mean(), the attached gradient with respect to the linear biases is minus the sample
@@ -120,30 +126,35 @@ def exact_mean_spins(graph: Ising, linear: torch.Tensor, quadratic: torch.Tensor
         torch.Tensor: The expected value of every spin under every model, of shape
         ``(models, n_nodes)``.
     """
-    states = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=graph.n_nodes)))
+    configurations = torch.tensor(list(itertools.product([-1.0, 1.0], repeat=graph.n_nodes)))
     # The energy of every configuration under every model: (models, 2 ** n_nodes)
-    energies = graph.energy(states.expand(len(linear), -1, -1), linear, quadratic)
-    return torch.softmax(-energies, -1) @ states
+    energies = graph.energy(
+        configurations.expand(len(linear), -1, -1), linear=linear, quadratic=quadratic
+    )
+    return torch.softmax(-energies, -1) @ configurations
 
 
 def ising_layer(sweeps: int = 30) -> dict:
     """Train a network whose outputs are the biases of an ``Ising`` layer.
 
     Args:
-        sweeps (int): Number of sweeps of the chains that every draw starts from random spins.
-            The default is that of the README; with 10 the chains are too short.
+        sweeps (int): Number of sweeps of the chains, which start from random spins at every
+            step. The default is that of the README; with 10 the chains are too short.
 
     Returns:
         dict: The ``targets``; the mean spins of the 300 samples at the first step (``before``)
         and at the last step (``after``); the exact mean spins of the models of the last step
-        (``exact``); all tensors of shape ``(4, 9)`` with one row per input; and the list
-        ``losses`` of the loss at every step.
+        (``exact``); all tensors of shape ``(4, 9)`` with one row per input; the list
+        ``losses`` of the loss at every step; ``beta``, the inverse temperature fitted to
+        the samples of the last step, one per input; ``moved``, the largest change of a mean
+        spin of the last models when they are sampled again with ten times the sweeps; and
+        ``noise``, the largest difference of a mean spin between two such sets of samples at
+        equal sweeps.
     """
     torch.manual_seed(0)
     graph = nx.grid_2d_graph(3, 3)  # 9 nodes and 12 edges
     ising = Ising(graph.nodes, graph.edges)  # default statistic: Mean()
-    # Every draw starts new chains from random spins and runs them for `sweeps` sweeps
-    sampler = BlockSampler(ising, schedule=[1.0] * sweeps, seed=0)
+    sampler = BlockSampler(ising, seed=0)
     network = torch.nn.Linear(4, ising.n_nodes + ising.n_edges)
     inputs = torch.eye(4)
     targets = 0.8 * (2.0 * torch.randint(0, 2, (4, 9)) - 1)  # a target for every mean spin
@@ -152,8 +163,10 @@ def ising_layer(sweeps: int = 30) -> dict:
     for step in range(200):
         # The network's 21 outputs: a linear bias per node, then a quadratic bias per edge
         linear, quadratic = network(inputs).split([ising.n_nodes, ising.n_edges], dim=-1)
-        spins = sampler.sample_biases(linear, quadratic, num_samples=300)  # (4, 300, 9)
-        means = ising(linear, quadratic, spins)                            # (4, 9)
+        # 300 samples per input: each a chain that starts from random spins and runs for
+        # `sweeps` sweeps at inverse temperature 1
+        spins = sampler.sample_biases(linear, quadratic, num_samples=300, sweeps=sweeps)
+        means = ising(linear, quadratic, spins)  # (4, 9), from spins of shape (4, 300, 9)
         loss = (means - targets).square().mean()
         optimizer.zero_grad()
         loss.backward()  # through the layer into the network
@@ -164,24 +177,45 @@ def ising_layer(sweeps: int = 30) -> dict:
     # What the models of the last step do exactly: each has only 512 configurations
     exact = exact_mean_spins(ising, linear.detach(), quadratic.detach())
     after = reached[-1]
+    # Two checks of the chains that exist at any size. First, the inverse temperature of the
+    # last samples under the biases that they were drawn from, one estimate per input: chains
+    # that have settled read near 1
+    fit = fit_inverse_temperature(
+        ising, spins, linear=linear.detach(), quadratic=quadratic.detach()
+    )
+    # Second, more sweeps: the models of the last step sampled again, 3000 samples each time,
+    # with the sweeps of the training and with ten times as many. A second set with ten times
+    # as many gives the noise: how far the 36 mean spins of two sets differ at equal sweeps.
+    # Means that move by more than that show chains that were too short
+    with torch.no_grad():
+        again = [sampler.sample_biases(linear, quadratic, num_samples=3000, sweeps=n).mean(-2)
+                 for n in (sweeps, 10 * sweeps, 10 * sweeps)]
+    moved = (again[1] - again[0]).abs().max().item()
+    noise = (again[2] - again[1]).abs().max().item()
     print(f"   chains of {sweeps} sweeps: the loss falls from {losses[0]:.3f} to {losses[-1]:.4f} "
           f"in {len(losses)} steps. At the last step the mean spins\n   are within "
           f"{(after - targets).abs().max().item():.2f} of their targets in the 300 samples, and "
           f"within {(exact - targets).abs().max().item():.2f} exactly (root mean square "
-          f"{(exact - targets).square().mean().sqrt().item():.2f})")
+          f"{(exact - targets).square().mean().sqrt().item():.2f}).\n   The inverse temperature "
+          f"fitted to these samples is {fit.beta.min().item():.2f} to "
+          f"{fit.beta.max().item():.2f} over the four inputs (standard errors up to "
+          f"{fit.standard_error.max().item():.2f}).\n   Sampled again with {10 * sweeps} sweeps "
+          f"in place of {sweeps}, 3000 samples each time, the mean spins of these models move "
+          f"by up to {moved:.2f};\n   two sets with {10 * sweeps} sweeps differ by up to "
+          f"{noise:.2f}, by sampling noise alone")
     return {"targets": targets, "before": reached[0], "after": after, "exact": exact,
-            "losses": losses}
+            "losses": losses, "beta": fit.beta, "moved": moved, "noise": noise}
 
 
 def mmd_training(repeats: int = 10) -> dict:
     """Train a Boltzmann machine against data with the squared MMD as the statistic.
 
     Args:
-        repeats (int): Number of repeat draws of new samples of the student, before and after
-            training. The first draw is the one of the README.
+        repeats (int): Number of repeats of the comparison, before and after training, each
+            with 1000 new samples of the student from a sampler with a seed of its own.
 
     Returns:
-        dict: The tensors ``before`` and ``after`` of shape ``(repeats, 10)``: per draw, the
+        dict: The tensors ``before`` and ``after`` of shape ``(repeats, 10)``: per repeat, the
         squared MMD between 1000 new samples of the student and the held-out data under every
         kernel, with the headline first and the orders 1 to 9 after it.
     """
@@ -191,38 +225,42 @@ def mmd_training(repeats: int = 10) -> dict:
     teacher = GraphRestrictedBoltzmannMachine(
         graph.nodes, graph.edges, linear=0.3 * torch.randn(9), quadratic=0.5 * torch.randn(12)
     )
-    data = BlockSampler(teacher, num_chains=5000, schedule=[1.0] * 100, seed=0).sample()
+    data = BlockSampler(teacher, num_chains=5000, seed=0).sample(sweeps=100)
     train, held_out = data[:4000], data[4000:]
 
+    # A model built without biases starts from linear biases of zero and small random
+    # quadratic biases
     student = GraphRestrictedBoltzmannMachine(graph.nodes, graph.edges)
     # 200 chains, kept between the training steps and advanced by 10 sweeps at every step. Chains
     # that are kept lag behind a model that changes, and more sweeps per step shorten the lag
-    sampler = BlockSampler(student, num_chains=200, schedule=[1.0] * 10, seed=1)
+    sampler = BlockSampler(student, num_chains=200, seed=1)
     optimizer = torch.optim.Adam(student.parameters(), lr=0.02)
 
-    def distance(seed: int = 2) -> torch.Tensor:
+    def distance(seed: int) -> torch.Tensor:
         """Squared MMD between 1000 new samples of the student and the held-out data."""
-        new = BlockSampler(student, num_chains=1000, schedule=[1.0] * 100, seed=seed).sample()
+        new = BlockSampler(student, num_chains=1000, seed=seed).sample(sweeps=100)
         return maximum_mean_discrepancy_loss(new, held_out)  # (10,): headline, then orders 1-9
 
-    seeds = range(2, 2 + repeats)  # the seeds of the samplers that draw the new samples
+    seeds = range(2, 2 + repeats)  # one repeat per seed: other samples of the student
     before = torch.stack([distance(seed) for seed in seeds])
     for step in range(300):
         reference = train[torch.randint(len(train), (200,))]  # 200 rows of data
-        loss = expectation(student, sampler.sample(), SquaredMMD(), reference)  # shape (10,)
+        samples = sampler.sample(sweeps=10)
+        loss = expectation(student, samples, SquaredMMD(), reference)  # shape (10,)
         optimizer.zero_grad()
         loss[0].backward()  # train on the headline
         optimizer.step()
     after = torch.stack([distance(seed) for seed in seeds])
 
     print("\n3. Training with the squared MMD: the distance between 1000 new samples of the")
-    print("   student and the held-out data, under every kernel. First the draw of the README,")
-    print(f"   then the smallest and the largest of {repeats} repeat draws")
+    print("   student and the held-out data, under every kernel. First the repeat with seed 2,")
+    print(f"   then the smallest and the largest of the {repeats} repeats (seeds 2 to "
+          f"{seeds[-1]})")
     print(f"   {'kernel':9s} {'before training':29s} after 300 steps")
     for k in range(before.shape[1]):
         name = "headline" if k == 0 else f"order {k}"
-        cells = [f"{draws[0, k].item():7.4f} ({draws[:, k].min().item():7.4f} to "
-                 f"{draws[:, k].max().item():7.4f})" for draws in (before, after)]
+        cells = [f"{values[0, k].item():7.4f} ({values[:, k].min().item():7.4f} to "
+                 f"{values[:, k].max().item():7.4f})" for values in (before, after)]
         print(f"   {name:9s} {cells[0]}  {cells[1]}")
     return {"before": before, "after": after}
 
@@ -243,6 +281,8 @@ def run(outdir: str | None = None) -> dict:
     print("   For comparison, chains that are too short. The loss does not show it: the network")
     print("   learns biases whose short chains give the target means, not biases whose models do")
     ising_layer(sweeps=10)
+    print("   The fitted inverse temperature misses those chains. It shows much shorter ones")
+    ising_layer(sweeps=3)
     results = {"gradient": gradient, "layer": layer, "mmd": mmd_training()}
     if outdir is not None:
         render_figures(results, outdir)
@@ -259,14 +299,16 @@ def render_figures(results: dict, outdir: str) -> None:
     """
     import figure_style
 
+    # matplotlib takes arrays: every tensor is converted with `.numpy()` before it is drawn
+
     # Figure 1: the attached derivatives against the exact ones, one panel per kind of bias
     gradient = results["gradient"]
     fig, axes = figure_style.new_figure(ncols=2, height=4.7, sharex=True, sharey=True)
     kinds = (("a linear bias", slice(0, 9)), ("a quadratic bias", slice(9, None)))
     for ax, (name, columns), color in zip(axes, kinds, figure_style.SERIES):
-        exact = gradient["exact"][:, columns].flatten()
-        ax.plot(exact, gradient["estimated"][:, columns].flatten(), color=color,
-                **figure_style.POINTS)
+        exact = gradient["exact"][:, columns].flatten().numpy()
+        estimated = gradient["estimated"][:, columns].flatten().numpy()
+        ax.plot(exact, estimated, color=color, **figure_style.POINTS)
         figure_style.style(ax)
         figure_style.title(ax, f"With respect to {name}: {len(exact)} derivatives")
         ax.set_xlabel("exact derivative, from all 512 configurations")
@@ -279,12 +321,12 @@ def render_figures(results: dict, outdir: str) -> None:
     # Figure 2: the mean spins of the Ising layer before and after training, and the targets
     layer = results["layer"]
     fig, axes = figure_style.new_figure(ncols=3, height=2.9, sharey=True)
-    panels = (("Mean spins at the first step", layer["before"]),
-              (f"Mean spins after {len(layer['losses'])} steps", layer["after"]),
+    panels = (("Mean spins at step 1", layer["before"]),
+              (f"Mean spins at step {len(layer['losses'])}", layer["after"]),
               ("Target mean spins", layer["targets"]))
     for ax, (name, values) in zip(axes, panels):
-        image = ax.imshow(values, cmap=figure_style.DIVERGING, vmin=-1, vmax=1, aspect="auto",
-                          interpolation="nearest")
+        image = ax.imshow(values.numpy(), cmap=figure_style.DIVERGING, vmin=-1, vmax=1,
+                          aspect="auto", interpolation="nearest")
         figure_style.style(ax, grid=False)
         figure_style.title(ax, name)
         ax.set_xticks(range(9))  # inputs and spins are numbered from 0, as in the code
@@ -306,24 +348,24 @@ def render_figures(results: dict, outdir: str) -> None:
     mmd = results["mmd"]
     fig, ax = figure_style.new_figure()
     kernels = torch.arange(mmd["before"].shape[1])
-    states = ((mmd["before"], figure_style.CONTEXT, "before training", -0.14),
+    stages = ((mmd["before"], figure_style.CONTEXT, "before training", -0.14),
               (mmd["after"], figure_style.BLUE, "after 300 steps", 0.14))
     points = dict(figure_style.POINTS, markersize=5.5)
-    for draws, color, name, shift in states:
-        ax.plot((kernels + shift).expand_as(draws).flatten(), draws.flatten(), color=color,
-                label=name, **points)
+    for values, color, name, shift in stages:
+        positions = (kernels + shift).expand_as(values).flatten().numpy()
+        ax.plot(positions, values.flatten().numpy(), color=color, label=name, **points)
     figure_style.style(ax)
     ax.grid(False, axis="x")
     ax.set_ylim(bottom=-0.1 * mmd["before"].max().item())  # room for the name of the line at zero
     figure_style.reference_line(ax, 0.0, "0 on average for two sets from one distribution",
                                 at=0.0, before=True)
-    ax.set_xticks(kernels, ["headline", *(str(k) for k in kernels[1:].tolist())])
+    ax.set_xticks(kernels.numpy(), ["headline", *(str(k) for k in kernels[1:].tolist())])
     ax.set_xlabel("kernel: the headline, then the interaction orders 1 to 9")
     ax.set_ylabel("squared MMD to the held-out data")
     figure_style.title(ax, "Distance between new samples of the student and the held-out data")
     figure_style.legend(ax, loc="upper right",
-                        title=f"{len(mmd['before'])} draws of 1000 samples", title_fontsize=9,
-                        alignment="left")
+                        title=f"{len(mmd['before'])} repeats, 1000 samples each",
+                        title_fontsize=9, alignment="left")
     figure_style.save(fig, outdir, "nn_mmd_training.png")
 
 

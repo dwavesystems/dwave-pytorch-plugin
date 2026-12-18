@@ -27,12 +27,8 @@ from collections.abc import Callable
 
 import torch
 
-from dwave.plugins.torch.kernels import (
-    _check_soft_spins,
-    _off_diagonal_distances,
-    _validate_alpha,
-    kernel_means,
-)
+from dwave.plugins.torch.kernels import squared_mmd, squared_mmd_leave_one_out, validate_alpha
+from dwave.plugins.torch.spins import validate_soft_spins, validate_spins
 
 __all__ = ["Mean", "SquaredMMD"]
 
@@ -43,11 +39,12 @@ class Mean(torch.nn.Module):
 
     With this statistic the :class:`~dwave.plugins.torch.nn.Ising` layer estimates the expectation
     :math:`\mathbb E[g(S)]` of the transform; with the identity transform, the default, it
-    estimates the mean spins, and ``Mean(graph.statistics)`` estimates the sufficient statistics of
-    the Ising model on ``graph``. The leave-one-out values are closed form, so the gradient of the
-    layer costs nothing beyond the transform; the resulting weights are the centred transforms
-    divided by ``M - 1``, i.e. the gradient is minus the unbiased sample covariance of the
-    transform with the sufficient statistics. It is an unbiased estimate of the gradient of
+    estimates the mean spins, and ``Mean(graph.sufficient_statistics)`` estimates the mean
+    sufficient statistics of the Ising model on ``graph``. The leave-one-out values are closed
+    form, so the gradient of the layer costs nothing beyond the transform; the resulting weights
+    are the centred transforms divided by ``M - 1``, i.e. the gradient is minus the unbiased
+    sample covariance of the transform with the sufficient statistics. It is an unbiased
+    estimate of the gradient of
     :math:`\mathbb E[g(S)]`. A loss applied to the output is evaluated at the mean of ``M``
     samples and not at that expectation, so its gradient carries a bias of order ``1 / M`` (see
     :func:`~dwave.plugins.torch.nn.functional.expectation`).
@@ -67,16 +64,32 @@ class Mean(torch.nn.Module):
         self.transform = transform
 
     def per_sample(self, spins: torch.Tensor, *inputs: torch.Tensor) -> torch.Tensor:
-        """The transform of every sample, shape ``(..., M, D)``."""
+        """The transform of every sample, shape ``(..., M, D)``.
+
+        Args:
+            spins (torch.Tensor): Samples of shape ``(..., M, N)``: a floating tensor of ``-1``
+                and ``+1``.
+            *inputs (torch.Tensor): Further inputs of the transform.
+
+        Raises:
+            TypeError: If ``spins`` is not a tensor.
+            ValueError: If ``spins`` does not have a floating dtype and the shape
+                ``(..., M, N)``, or holds a value other than ``-1`` and ``+1``.
+        """
+        validate_spins(spins, min_ndim=2)
         return spins if self.transform is None else self.transform(spins, *inputs)
 
     def forward(self, spins: torch.Tensor, *inputs: torch.Tensor) -> torch.Tensor:
-        """The mean over the samples of the transform, shape ``(..., D)``."""
+        """The mean over the samples of the transform, shape ``(..., D)``; the arguments and
+        the errors are those of :meth:`per_sample`."""
         return self.per_sample(spins, *inputs).mean(-2)
 
     def leave_one_out(self, spins: torch.Tensor, *inputs: torch.Tensor) -> torch.Tensor:
-        """The mean over all samples but one, for every sample, shape ``(..., M, D)``."""
+        """The mean over all samples but one, for every sample, shape ``(..., M, D)``; requires
+        at least two samples per set, and is otherwise as :meth:`per_sample`."""
         values = self.per_sample(spins, *inputs)
+        if values.shape[-2] < 2:
+            raise ValueError(f"At least 2 samples are required, got {values.shape[-2]}.")
         return (values.sum(-2, keepdim=True) - values) / (values.shape[-2] - 1)
 
 
@@ -93,7 +106,8 @@ class SquaredMMD(torch.nn.Module):
                 + \frac{1}{R(R-1)} \sum_{r \ne r'} k(z_r, z_{r'}),
 
     the estimator of :func:`~dwave.plugins.torch.nn.functional.maximum_mean_discrepancy_loss`,
-    here for batches of sample sets and for every kernel :math:`k` of the Hamming-isotropic
+    which both compute with :func:`~dwave.plugins.torch.kernels.squared_mmd`. Here it serves
+    batches of sample sets, for every kernel :math:`k` of the Hamming-isotropic
     battery of :mod:`dwave.plugins.torch.kernels`: the value has ``D = N + 1`` entries, entry 0
     the headline kernel (the Gaussian kernel :math:`e^{-d_H / \sqrt N}`, or the alpha row when
     kernel weights are held) and entry :math:`k = 1..N` the order-:math:`k` kernel. As a function
@@ -104,12 +118,14 @@ class SquaredMMD(torch.nn.Module):
     statistics :math:`T`. The reference sample receives its gradient through the kernel, which is
     evaluated at the real distance :math:`(N - \langle s, z \rangle) / 2` and is therefore smooth
     in a soft reference (an encoder's ``tanh`` output, or straight-through spins), so an encoder
-    producing ``z`` and a Boltzmann machine producing the samples are trained by one loss, for
-    example ``expectation(prior, samples, SquaredMMD(), z)[..., 0].sum().backward()``.
+    producing the reference and a Boltzmann machine producing the samples are trained by one
+    loss, for example
+    ``expectation(prior, samples, SquaredMMD(), reference)[..., 0].sum().backward()``.
 
     The leave-one-out values are closed form in the row means of the kernel matrices, so all
     of them together cost one more evaluation of the row means and not one evaluation of the
-    statistic per sample; the order kernels of all rows are summed in one sweep of
+    statistic per sample (:func:`~dwave.plugins.torch.kernels.squared_mmd_leave_one_out`); the
+    order kernels of all rows are summed in one sweep of
     :class:`~dwave.plugins.torch.kernels.KravchukSums`. The kernel weights are a buffer, so they
     move with :meth:`~torch.nn.Module.to` and are saved in :meth:`~torch.nn.Module.state_dict`.
     The computation runs in the wider of the dtypes of the samples and of the reference, so the
@@ -119,8 +135,8 @@ class SquaredMMD(torch.nn.Module):
 
     Args:
         alpha (torch.Tensor, optional): Kernel weights over orders ``1..N``, a 1-D tensor of
-            finite nonnegative entries with at least one positive, for example the weights an
-            :class:`~dwave.plugins.torch.evaluation.Evaluator` calibrated. Defaults to ``None``,
+            finite nonnegative entries with at least one positive, for example the weights that
+            :func:`~dwave.plugins.torch.evaluation.calibrate` returns. Defaults to ``None``,
             the Gaussian headline.
 
     Attributes:
@@ -136,17 +152,15 @@ class SquaredMMD(torch.nn.Module):
     def __init__(self, alpha: torch.Tensor | None = None) -> None:
         super().__init__()
         if alpha is not None:
-            _validate_alpha(alpha)
+            validate_alpha(alpha)
             alpha = alpha.clone()
         self.register_buffer("alpha", alpha)
 
     def extra_repr(self) -> str:
         return "headline=gaussian" if self.alpha is None else f"alpha of {self.alpha.shape[0]} orders"
 
-    def _row_means(
-        self, spins: torch.Tensor, reference: torch.Tensor, min_samples: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Row means of the kernel matrices, per profile.
+    def _check(self, spins: torch.Tensor, reference: torch.Tensor, min_samples: int) -> None:
+        """Raise unless the samples and the reference sample go together.
 
         Args:
             spins (torch.Tensor): Samples of shape ``(..., M, N)``.
@@ -154,66 +168,63 @@ class SquaredMMD(torch.nn.Module):
             min_samples (int): The least number of samples ``M`` that the caller requires.
 
         Raises:
+            TypeError: If ``spins`` or ``reference`` is not a tensor.
             ValueError: If there are fewer than ``min_samples`` samples or fewer than two reference
-                items, the spin dimensions differ, or the inputs are not finite soft spins.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor]: The means over the other samples of
-            the kernel with every sample, shape ``(D, ..., M)``; the means over the reference of
-            the kernel with every sample, shape ``(D, ..., M)``; and the mean kernel between
-            distinct reference items, shape ``(D, ...)``; profile-indexed on the first axis.
+                rows, the numbers of columns differ, the leading dimensions of the reference
+                do not match those of the samples, an input is not finite soft spins of a
+                floating dtype or holds only 0s and 1s (bits), or the kernel weights do not
+                hold one weight per spin.
         """
-        _check_soft_spins(spins, "spins")
-        _check_soft_spins(reference, "reference")
+        validate_soft_spins(spins, "spins", min_ndim=2)
         n_samples, n_nodes = spins.shape[-2:]
+        validate_soft_spins(reference, "reference", dim=n_nodes, min_ndim=2)
         n_reference = reference.shape[-2]
-        if reference.shape[-1] != n_nodes:
-            raise ValueError(
-                f"The reference sample must have {n_nodes} spins per item like the samples, got "
-                f"shape {tuple(reference.shape)}."
-            )
         if n_samples < min_samples:
             raise ValueError(f"At least {min_samples} samples are required, got {n_samples}.")
         if n_reference < 2:
-            raise ValueError(f"At least two reference items are required, got {n_reference}.")
+            raise ValueError(f"At least two reference rows are required, got {n_reference}.")
         if self.alpha is not None:
-            _validate_alpha(self.alpha, n_nodes)
-        dtype = torch.promote_types(spins.dtype, reference.dtype)
-        spins, reference = spins.to(dtype), reference.to(dtype)
-        reference = reference.expand(*spins.shape[:-2], *reference.shape[-2:])
-        between = kernel_means(_off_diagonal_distances(spins, n_nodes), n_nodes, self.alpha)
-        to_reference = kernel_means((n_nodes - spins @ reference.mT) / 2, n_nodes, self.alpha)
-        within_reference = kernel_means(
-            _off_diagonal_distances(reference, n_nodes).flatten(-2), n_nodes, self.alpha
-        )
-        return between, to_reference, within_reference
+            validate_alpha(self.alpha, n_nodes)
+        # One reference sample for every set of samples, or one per set
+        batch_shape = spins.shape[:-2]
+        try:
+            matches = torch.broadcast_shapes(reference.shape[:-2], batch_shape) == batch_shape
+        except RuntimeError:
+            matches = False
+        if not matches:
+            batch = "".join(f"{size}, " for size in batch_shape)
+            per_set = f" or ({batch}R, {n_nodes})" if batch else ""
+            raise ValueError(
+                f"reference must have shape (R, {n_nodes}){per_set} to go with spins of shape "
+                f"{tuple(spins.shape)}, got {tuple(reference.shape)}."
+            )
 
     def forward(self, spins: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
         """The squared maximum mean discrepancy estimates, shape ``(..., N + 1)``.
 
         Args:
-            spins (torch.Tensor): Samples of shape ``(..., M, N)``, at least two per set.
+            spins (torch.Tensor): Samples of shape ``(..., M, N)``, at least two per set: spins,
+                or soft spins in ``[-1, 1]``, of a floating dtype.
             reference (torch.Tensor): Reference sample of shape ``(..., R, N)`` or ``(R, N)``, at
-                least two items, hard or soft spins in ``[-1, 1]``.
+                least two rows: spins, or soft spins in ``[-1, 1]``, of a floating dtype.
+
+        Raises:
+            TypeError: If ``spins`` or ``reference`` is not a tensor.
+            ValueError: If ``spins`` or ``reference`` is not a floating tensor of finite values
+                in ``[-1, 1]`` or holds only 0s and 1s (bits, which map to spins as
+                ``2 * bits - 1``); there are too few samples or reference rows; or the
+                reference does not have the columns of the samples and leading dimensions
+                that match theirs.
 
         Returns:
             torch.Tensor: The estimates, entry 0 the headline kernel and entry ``k`` the
             order-``k`` kernel.
         """
-        between, to_reference, within = self._row_means(spins, reference, min_samples=2)
-        value = between.mean(-1) - 2 * to_reference.mean(-1) + within
-        return value.movedim(0, -1)
+        self._check(spins, reference, min_samples=2)
+        return squared_mmd(spins, reference, self.alpha)
 
     def leave_one_out(self, spins: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
         """The estimates on every set of all samples but one, shape ``(..., M, N + 1)``; requires
-        at least three samples per set."""
-        between, to_reference, within = self._row_means(spins, reference, min_samples=3)
-        n_samples = spins.shape[-2]
-        # The within-sample mean over the other M - 1 samples: all ordered pairs minus the pairs
-        # involving the left-out sample, over (M - 1)(M - 2) pairs
-        between_others = (between.sum(-1, keepdim=True) - 2 * between) / (n_samples - 2)
-        to_reference_others = (
-            n_samples * to_reference.mean(-1, keepdim=True) - to_reference
-        ) / (n_samples - 1)
-        values = between_others - 2 * to_reference_others + within.unsqueeze(-1)
-        return values.movedim(0, -1)
+        at least three samples per set, and is otherwise as :meth:`forward`."""
+        self._check(spins, reference, min_samples=3)
+        return squared_mmd_leave_one_out(spins, reference, self.alpha)
